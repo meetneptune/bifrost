@@ -223,11 +223,13 @@ jobs:
           {
             source .github/workflows/scripts/setup-go-workspace.sh
             set +e
-            go build ./core/... ./framework/...
+            BUILD_FAILED=0
+            go build ./core/... ./framework/... || BUILD_FAILED=1
             # transports main embeds the UI; stub it so the build compiles.
             mkdir -p transports/bifrost-http/ui
             [ -f transports/bifrost-http/ui/index.html ] || echo "stub" > transports/bifrost-http/ui/index.html
-            go build ./transports/...
+            go build ./transports/... || BUILD_FAILED=1
+            [ "${BUILD_FAILED}" -eq 0 ]
           } > /tmp/build.log 2>&1
           BUILD_RC=$?
           if [ ${BUILD_RC} -eq 0 ]; then

@@ -1936,6 +1936,7 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 	if !firstAdmin && !forceClientSync && clientConfig.ConfigHash == fileHash {
 		// Hash matches - keep DB config (preserves UI changes to both client and tool manager settings)
 		logger.Debug("client config hash matches, keeping DB config")
+		config.ClientConfig.AttributionHeaders = configData.Client.AttributionHeaders
 	} else if !firstAdmin && !forceClientSync &&
 		clientConfig.ConfigHash == baseHash && toolManagerFromFile != nil {
 		// Legacy hash match (pre-upgrade): the stored hash covers only the client section and

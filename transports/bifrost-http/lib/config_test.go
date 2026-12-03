@@ -28402,3 +28402,31 @@ func TestValidateClientConfig_AttributionHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadClientConfig_AttributionHeadersComeFromFileOnHashMatch(t *testing.T) {
+	SetLogger(&testLogger{})
+	store := NewMockConfigStore()
+	cfg := &Config{ConfigStore: store}
+	load := func(raw string) {
+		var data ConfigData
+		require.NoError(t, json.Unmarshal([]byte(raw), &data))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
+	}
+	load(`{"client":{"drop_excess_requests":false,"attribution_headers":{"user_id":"x-user"}}}`)
+	require.NotNil(t, cfg.ClientConfig.AttributionHeaders)
+
+	stored := *cfg.ClientConfig
+	stored.AttributionHeaders = nil
+	store.clientConfig = &stored
+
+	load(`{"client":{"drop_excess_requests":false,"attribution_headers":{"user_id":"x-user"}}}`)
+	require.NotNil(t, cfg.ClientConfig.AttributionHeaders, "attribution is not persisted, so a matching hash must still apply the file value")
+	assert.Equal(t, "x-user", cfg.ClientConfig.AttributionHeaders.UserID)
+
+	load(`{"client":{"drop_excess_requests":false,"attribution_headers":{"user_id":"x-other"}}}`)
+	require.NotNil(t, cfg.ClientConfig.AttributionHeaders)
+	assert.Equal(t, "x-other", cfg.ClientConfig.AttributionHeaders.UserID)
+
+	load(`{"client":{"drop_excess_requests":false}}`)
+	assert.Nil(t, cfg.ClientConfig.AttributionHeaders, "removing the setting from the file clears it")
+}

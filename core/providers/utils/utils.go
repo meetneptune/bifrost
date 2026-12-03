@@ -4652,6 +4652,9 @@ func ProcessAndSendError(
 			Error:   err,
 		},
 	}
+	if errors.Is(err, ErrStreamIdleTimeout) {
+		bifrostError.Error.Code = schemas.Ptr("server_error")
+	}
 	// A read error (an idle timeout, a dropped connection) ends the stream like a
 	// cancel does, so it bills the usage the provider already reported.
 	attachBilledUsageFromContext(ctx, bifrostError)

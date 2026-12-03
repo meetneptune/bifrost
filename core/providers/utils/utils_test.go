@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -2491,6 +2492,45 @@ func TestProcessAndSendError_CompletesSpanAsError(t *testing.T) {
 			CloseStream(ctx, responseChan)
 			if tracer.endStatus != schemas.SpanStatusError {
 				t.Errorf("CloseStream overwrote the span status with %q", tracer.endStatus)
+			}
+		})
+	}
+}
+
+func TestProcessAndSendError_CodesOnlyIdleTimeoutAsRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"idle timeout", fmt.Errorf("read: %w", ErrStreamIdleTimeout), "server_error"},
+		{"other read failure", io.ErrUnexpectedEOF, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newFinalizerTestContext(&finalizerTestTracer{})
+			responseChan := make(chan *schemas.BifrostStreamChunk, 1)
+			passthrough := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return resp, err
+			}
+			ProcessAndSendError(ctx, passthrough, tc.err, responseChan, nil, nil)
+			select {
+			case chunk := <-responseChan:
+				if chunk.BifrostError == nil || chunk.BifrostError.Error == nil {
+					t.Fatal("stream chunk has no error")
+				}
+				got := chunk.BifrostError.Error
+				if got.Type != nil || !errors.Is(got.Error, tc.err) {
+					t.Fatalf("stream error = %+v, want the original untyped read failure", got)
+				}
+				wire, err := sonic.Marshal(chunk.BifrostError)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if code := gjson.GetBytes(wire, "error.code").String(); code != tc.code {
+					t.Errorf("stream error code = %q, want %q", code, tc.code)
+				}
+			default:
+				t.Fatal("no stream error delivered")
 			}
 		})
 	}

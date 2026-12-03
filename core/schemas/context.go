@@ -491,6 +491,9 @@ func (bc *BifrostContext) ReportingUserName() string {
 	if v, _ := bc.Value(BifrostContextKeyUserName).(string); v != "" {
 		return v
 	}
+	if v, _ := bc.Value(BifrostContextKeyUserID).(string); v != "" {
+		return v
+	}
 	if v, _ := bc.Value(BifrostContextKeyReportingUserName).(string); v != "" {
 		return v
 	}

@@ -37,6 +37,9 @@ func SpanEnrichmentFromContext(ctx context.Context) *SpanEnrichment {
 	e.BusinessUnitName = str(BifrostContextKeyGovernanceBusinessUnitName)
 	e.ProjectID = str(BifrostContextKeyGovernanceProjectID)
 	e.ProjectName = str(BifrostContextKeyGovernanceProjectName)
+	e.PromptID = str(BifrostContextKeySelectedPromptID)
+	e.PromptName = str(BifrostContextKeySelectedPromptName)
+	e.PromptVersion = str(BifrostContextKeySelectedPromptVersion)
 	// Reporting-only attribution fallback: a label captured from a configured
 	// inbound header never feeds credential, grant, or pricing resolution.
 	e.UserID = str(BifrostContextKeyUserID)
@@ -97,6 +100,9 @@ func (e *SpanEnrichment) ApplyToSpan(span *Span) {
 	setSpanStr(span, AttrBifrostBusinessUnitName, e.BusinessUnitName)
 	setSpanStr(span, AttrBifrostProjectID, e.ProjectID)
 	setSpanStr(span, AttrBifrostProjectName, e.ProjectName)
+	setSpanStr(span, AttrBifrostPromptID, e.PromptID)
+	setSpanStr(span, AttrBifrostPromptName, e.PromptName)
+	setSpanStr(span, AttrBifrostPromptVersion, e.PromptVersion)
 	setSpanStr(span, AttrBifrostUserID, e.UserID)
 	setSpanStr(span, AttrBifrostUserName, e.UserName)
 	setSpanStr(span, AttrBifrostUserEmail, e.UserEmail)

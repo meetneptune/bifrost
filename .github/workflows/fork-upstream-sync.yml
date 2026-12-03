@@ -222,6 +222,7 @@ jobs:
           set -uo pipefail
           {
             source .github/workflows/scripts/setup-go-workspace.sh
+            set +e
             go build ./core/... ./framework/...
             # transports main embeds the UI; stub it so the build compiles.
             mkdir -p transports/bifrost-http/ui

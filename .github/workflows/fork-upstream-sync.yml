@@ -69,7 +69,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.4"
 
       - name: Fetch upstream tags
         run: |
@@ -225,11 +225,14 @@ jobs:
           set -uo pipefail
           {
             source .github/workflows/scripts/setup-go-workspace.sh
-            go build ./core/... ./framework/...
+            set +e
+            BUILD_FAILED=0
+            go build ./core/... ./framework/... || BUILD_FAILED=1
             # transports main embeds the UI; stub it so the build compiles.
             mkdir -p transports/bifrost-http/ui
             [ -f transports/bifrost-http/ui/index.html ] || echo "stub" > transports/bifrost-http/ui/index.html
-            go build ./transports/...
+            go build ./transports/... || BUILD_FAILED=1
+            [ "${BUILD_FAILED}" -eq 0 ]
           } > /tmp/build.log 2>&1
           BUILD_RC=$?
           if [ ${BUILD_RC} -eq 0 ]; then

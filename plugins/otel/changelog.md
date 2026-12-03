@@ -1,12 +1,3 @@
-- feat: export A2A client spans and the a2a.client.operation.duration metric
-- feat: add export_raw_payloads profile option
-- feat: add excluded_attributes profile option
-- feat: export bifrost.cost.* breakdown attributes
-- feat: read the typed LLM span payload
-- feat: OTLP exporters dial through the global API proxy
-- feat: strip exported content for virtual keys that turn content logging off
-- feat: implement HTTPTransportResponseHeadersHook as a no-op
-- fix: report effective status and add error_type to bifrost_error_requests_total
-- fix: honour the https scheme on OTLP HTTP metrics endpoints
-- fix: rename the per-replica datapoint label to bifrost_instance_id
-- chore: upgraded core to v1.12.0 and framework to v1.9.0
+- feat: settled relay job costs are added to relay cost, without counting a relay call
+- fix: metric labels come from the enrichment registry, adding `alias`, `app`, `routing_engine_used`, `routing_rule_id`, `routing_rule_name` and `complexity_tier`
+- chore: upgraded core to v1.17.0 and framework to v1.14.0

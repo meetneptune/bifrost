@@ -151,6 +151,16 @@ func applyLiteLLMResponsesResponseMetadata(response *schemas.BifrostResponsesRes
 	applyLiteLLMServedModel(&response.Model, &response.ExtraFields, metadata.model)
 }
 
+func applyLiteLLMResponsesStreamEventMetadata(event *schemas.BifrostResponsesStreamResponse, metadata *liteLLMResponseMetadata) {
+	if event == nil || metadata == nil {
+		return
+	}
+	applyLiteLLMResponsesResponseMetadata(event.Response, metadata)
+	if event.Response != nil && event.Response.ExtraFields.RoutingInfo.ServerSideFallbackModel != nil {
+		event.ExtraFields.RoutingInfo.ServerSideFallbackModel = event.Response.ExtraFields.RoutingInfo.ServerSideFallbackModel
+	}
+}
+
 func applyLiteLLMServedModel(model *string, extraFields *schemas.BifrostResponseExtraFields, servedModel string) {
 	if servedModel == "" {
 		return

@@ -139,4 +139,10 @@ func TestReportingUserIDNamePrecedence(t *testing.T) {
 	if mode := ctx.MCPAuthMode(); mode != MCPAuthModeUser {
 		t.Errorf("MCPAuthMode = %v, want MCPAuthModeUser", mode)
 	}
+
+	// An authenticated user with no name is never labeled with the caller's reporting name.
+	ctx.SetValue(BifrostContextKeyUserName, "")
+	if got := ctx.ReportingUserName(); got != "auth-user" {
+		t.Errorf("ReportingUserName = %q, want auth-user (the authenticated id), not the caller-supplied label", got)
+	}
 }

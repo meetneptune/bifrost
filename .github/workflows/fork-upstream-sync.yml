@@ -40,8 +40,6 @@ concurrency:
   group: fork-upstream-sync
   cancel-in-progress: false
 
-# The job adds an `upstream` remote, which makes gh default to maximhq/bifrost
-# (blocked by its IP allow list). Pin every gh call to this repository.
 env:
   GH_REPO: ${{ github.repository }}
 

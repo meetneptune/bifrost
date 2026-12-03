@@ -40,6 +40,9 @@ concurrency:
   group: fork-upstream-sync
   cancel-in-progress: false
 
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   sync:
     name: Sync upstream stable release into dev

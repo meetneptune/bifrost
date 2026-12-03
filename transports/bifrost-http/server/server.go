@@ -1710,7 +1710,9 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 		return fmt.Errorf("client config not found")
 	}
 	s.Config.Mu.Lock()
+	attribution := s.Config.ClientConfig.AttributionHeaders
 	*s.Config.ClientConfig = *config
+	s.Config.ClientConfig.AttributionHeaders = attribution
 	s.Config.Mu.Unlock()
 	if s.LogsCleaner != nil {
 		s.LogsCleaner.UpdateRetentionDays(config.LogRetentionDays)

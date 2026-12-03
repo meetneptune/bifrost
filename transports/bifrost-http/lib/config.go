@@ -1616,6 +1616,29 @@ func applyClientConfigDefaults(cc *configstore.ClientConfig) {
 	}
 }
 
+// ValidateAttributionHeaders checks an attribution_headers setting from config.json or PUT /api/config.
+func ValidateAttributionHeaders(ah *configstore.AttributionHeadersConfig) error {
+	if ah == nil {
+		return nil
+	}
+	if strings.TrimSpace(ah.UserID) == "" {
+		return fmt.Errorf("attribution_headers.user_id is required when attribution_headers is set")
+	}
+	for field, raw := range map[string]string{"user_id": ah.UserID, "user_name": ah.UserName} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		name, ok := schemas.NormalizeAttributionHeader(raw)
+		if !ok {
+			return fmt.Errorf("attribution_headers.%s %q is not a valid HTTP header name", field, raw)
+		}
+		if !schemas.IsAttributionHeaderAllowed(name) {
+			return fmt.Errorf("attribution_headers.%s %q is not allowed: credential-bearing, x-bf-*, and hop-by-hop headers cannot be attribution sources", field, raw)
+		}
+	}
+	return nil
+}
+
 // validateClientConfig checks invariants on a fully-merged client config that
 // must hold regardless of the source (config.json, DB, or defaults). It returns
 // an error rather than silently correcting a value so an out-of-range setting
@@ -1649,22 +1672,8 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	// request-header map and are stripped from upstream forwarding, so they
 	// must normalize cleanly and must not name a credential-bearing,
 	// transport-reserved, or hop-by-hop header.
-	if ah := cc.AttributionHeaders; ah != nil {
-		if strings.TrimSpace(ah.UserID) == "" {
-			return fmt.Errorf("attribution_headers.user_id is required when attribution_headers is set")
-		}
-		for field, raw := range map[string]string{"user_id": ah.UserID, "user_name": ah.UserName} {
-			if strings.TrimSpace(raw) == "" {
-				continue
-			}
-			name, ok := schemas.NormalizeAttributionHeader(raw)
-			if !ok {
-				return fmt.Errorf("attribution_headers.%s %q is not a valid HTTP header name", field, raw)
-			}
-			if !schemas.IsAttributionHeaderAllowed(name) {
-				return fmt.Errorf("attribution_headers.%s %q is not allowed: credential-bearing, x-bf-*, and hop-by-hop headers cannot be attribution sources", field, raw)
-			}
-		}
+	if err := ValidateAttributionHeaders(cc.AttributionHeaders); err != nil {
+		return err
 	}
 	// When OAuth discovery is enabled, every issuer reference (the discovery
 	// documents' issuer/token_endpoint/jwks_uri, the authorize redirect, JWT

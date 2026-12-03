@@ -985,6 +985,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
+	if payload.ClientConfig.AttributionHeaders != nil {
+		if err := lib.ValidateAttributionHeaders(payload.ClientConfig.AttributionHeaders); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		updatedConfig.AttributionHeaders = payload.ClientConfig.AttributionHeaders
+	}
+
 	// Handle RequiredHeaders changes (no restart needed - governance plugin reads via pointer)
 	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
 

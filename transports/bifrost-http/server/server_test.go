@@ -3354,3 +3354,19 @@ func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
 	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
 	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
 }
+
+func TestReloadClientConfigFromConfigStore_KeepsFileOwnedAttributionHeaders(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+
+	store := &clientConfigOnlyStore{}
+	attribution := &configstore.AttributionHeadersConfig{UserID: "x-user"}
+	cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{AttributionHeaders: attribution}}
+	server := &BifrostHTTPServer{Config: cfg}
+
+	store.clientConfig = configstore.ClientConfig{LogRetentionDays: 7}
+	require.NoError(t, server.ReloadClientConfigFromConfigStore(context.Background()))
+	assert.Equal(t, 7, cfg.ClientConfig.LogRetentionDays, "the stored settings are applied")
+	assert.Same(t, attribution, cfg.ClientConfig.AttributionHeaders, "attribution is not stored, so a reload must not clear it")
+}

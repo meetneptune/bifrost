@@ -2324,3 +2324,28 @@ func TestUpdateProxyConfig_ErrorsDoNotEchoURLPassword(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateConfig_AttributionHeaders(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: true}}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":7,"attribution_headers":{"user_id":"x-user","user_name":"x-user-name"}}}`)
+	h.updateConfig(set)
+	require.Equal(t, 200, set.Response.StatusCode(), string(set.Response.Body()))
+	require.NotNil(t, cfg.ClientConfig.AttributionHeaders)
+	assert.Equal(t, "x-user", cfg.ClientConfig.AttributionHeaders.UserID)
+	assert.Equal(t, "x-user-name", cfg.ClientConfig.AttributionHeaders.UserName)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, 200, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	require.NotNil(t, cfg.ClientConfig.AttributionHeaders, "a payload that omits attribution_headers leaves the setting alone")
+	assert.Equal(t, "x-user", cfg.ClientConfig.AttributionHeaders.UserID)
+
+	rejected := putConfigCtx(`{"client_config":{"log_retention_days":8,"attribution_headers":{"user_id":"authorization"}}}`)
+	h.updateConfig(rejected)
+	assert.Equal(t, 400, rejected.Response.StatusCode(), string(rejected.Response.Body()))
+	assert.Equal(t, "x-user", cfg.ClientConfig.AttributionHeaders.UserID, "a rejected value does not replace the live setting")
+}

@@ -1945,7 +1945,7 @@ func HandleOpenAIChatCompletionStreaming(
 				if usageSeen && pendingFinalEvent.Response != nil {
 					pendingFinalEvent.Response.Usage = usage.ToResponsesResponseUsage()
 				}
-				applyLiteLLMResponsesResponseMetadata(pendingFinalEvent.Response, parseLiteLLMResponseMetadataFromContext(ctx))
+				applyLiteLLMResponsesStreamEventMetadata(pendingFinalEvent, parseLiteLLMResponseMetadataFromContext(ctx))
 				if sendBackRawRequest {
 					providerUtils.ParseAndSetRawRequest(&pendingFinalEvent.ExtraFields, jsonBody)
 				}
@@ -2521,7 +2521,7 @@ func HandleOpenAIResponsesStreaming(
 
 			response.ExtraFields.ChunkIndex = response.SequenceNumber
 			if response.Type == schemas.ResponsesStreamResponseTypeCompleted || response.Type == schemas.ResponsesStreamResponseTypeIncomplete {
-				applyLiteLLMResponsesResponseMetadata(response.Response, parseLiteLLMResponseMetadataFromContext(ctx))
+				applyLiteLLMResponsesStreamEventMetadata(&response, parseLiteLLMResponseMetadataFromContext(ctx))
 				recordResponsesServerToolUsage(response.Response, jsonBody)
 				// Set raw request if enabled
 				if sendBackRawRequest {

@@ -198,3 +198,30 @@ func TestApplyLiteLLMResponsesResponseMetadata(t *testing.T) {
 		t.Fatalf("model = %q", response.Model)
 	}
 }
+
+func TestApplyLiteLLMResponsesStreamEventMetadataSetsEnvelopeRoutingInfo(t *testing.T) {
+	metadata := parseLiteLLMResponseMetadata(map[string]string{
+		"X-Litellm-Model-Name": "fireworks_ai/accounts/fireworks/models/glm-5p3",
+	})
+	event := &schemas.BifrostResponsesStreamResponse{
+		Type:     schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{Model: "accounts/fireworks/routers/firerouter"},
+	}
+
+	applyLiteLLMResponsesStreamEventMetadata(event, metadata)
+
+	want := "accounts/fireworks/models/glm-5p3"
+	if got := event.ExtraFields.RoutingInfo.ServerSideFallbackModel; got == nil || *got != want {
+		t.Fatalf("envelope served model = %v, want %q", got, want)
+	}
+	if got := event.Response.ExtraFields.RoutingInfo.ServerSideFallbackModel; got == nil || *got != want {
+		t.Fatalf("nested served model = %v, want %q", got, want)
+	}
+
+	applyLiteLLMResponsesStreamEventMetadata(nil, metadata)
+	untouched := &schemas.BifrostResponsesStreamResponse{Response: &schemas.BifrostResponsesResponse{}}
+	applyLiteLLMResponsesStreamEventMetadata(untouched, nil)
+	if untouched.ExtraFields.RoutingInfo.ServerSideFallbackModel != nil {
+		t.Fatal("nil metadata must not set routing info")
+	}
+}

@@ -4273,15 +4273,15 @@ func (s *BifrostHTTPServer) Start() error {
 		if s.webrtcLiveHandler != nil {
 			s.webrtcLiveHandler.Close()
 		}
-		// Create shutdown context with timeout
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		// Perform graceful shutdown
-		if err := s.Server.Shutdown(); err != nil {
+		// Perform graceful shutdown. The cleanup budget starts after the drain, so a long
+		// stream cannot use up the time the logging plugin has to flush.
+		if err := drainHTTPServer(s.Server, shutdownStreamDrainTimeout); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
 		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownCleanupTimeout)
+		defer cancel()
 		// After the server: an in-flight /v1/mcp call finishes its /api hop first.
 		// Bounded by the shutdown timeout, so a stuck /api handler cannot hold it.
 		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
@@ -4368,7 +4368,7 @@ func (s *BifrostHTTPServer) Start() error {
 		case <-done:
 			logger.Info("cleanup completed")
 		case <-shutdownCtx.Done():
-			logger.Warn("cleanup timed out after 30 seconds")
+			logger.Warn("cleanup timed out after %s", shutdownCleanupTimeout)
 		}
 
 	case err := <-errChan:
@@ -4376,6 +4376,24 @@ func (s *BifrostHTTPServer) Start() error {
 		return err
 	}
 	return nil
+}
+
+// Shutdown budgets. Kubernetes sends SIGTERM after the preStop hook and SIGKILL when the
+// termination grace period ends; the meetneptune deploy gives 120s with a 15s preStop,
+// leaving 105s. Streams get shutdownStreamDrainTimeout to finish, then the cleanup that
+// flushes buffered logs (the logging plugin's drain is itself capped at 30s) gets
+// shutdownCleanupTimeout of its own, so a long stream cannot use up the flush's time.
+const (
+	shutdownStreamDrainTimeout = 60 * time.Second
+	shutdownCleanupTimeout     = 35 * time.Second
+)
+
+// drainHTTPServer stops srv accepting connections and waits up to timeout for in-flight
+// requests, long streams included, to finish.
+func drainHTTPServer(srv *fasthttp.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return srv.ShutdownWithContext(ctx)
 }
 
 // cleanupAfterServeError releases what Start had set up when Serve itself

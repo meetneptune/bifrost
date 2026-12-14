@@ -2339,6 +2339,15 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 		return args, nil
 	}
 	chatTool := []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search"}}}
+	jsonChatTools := func(raw string) []schemas.ChatTool {
+		var tools []schemas.ChatTool
+		if err := json.Unmarshal([]byte(raw), &tools); err != nil {
+			t.Fatalf("chat tools: %v", err)
+		}
+		return tools
+	}
+	writeFileTools := jsonChatTools(`[{"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]`)
+	dottedKeyTools := jsonChatTools(`[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"file.path":{"type":"string"}}}}}]`)
 	chat := func(model string, params *schemas.ChatParameters) *schemas.BifrostChatRequest {
 		return &schemas.BifrostChatRequest{
 			Provider: schemas.Vertex,
@@ -2461,6 +2470,15 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 		}, false, ""},
 		{"/v1/chat/completions stream on Gemini 2.5", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-2.5-flash", &schemas.ChatParameters{Tools: chatTool})))
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream on gemini-4-neon with write_file and bash tools", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-4-neon", &schemas.ChatParameters{Tools: writeFileTools})))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream on vertex/gemini-4-neon", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("vertex/gemini-4-neon", &schemas.ChatParameters{Tools: writeFileTools})))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream on gemini-4-neon with a dotted property name", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-4-neon", &schemas.ChatParameters{Tools: dottedKeyTools})))
 		}, false, `{"q":"lighthouse"}`},
 		{"/v1/chat/completions stream without tools", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", nil)))

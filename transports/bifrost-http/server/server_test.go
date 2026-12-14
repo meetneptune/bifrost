@@ -3374,6 +3374,28 @@ func TestReloadClientConfigFromConfigStore_KeepsFileOwnedAttributionHeaders(t *t
 // A stream that outlives SIGTERM must not hold up shutdown past the drain budget: the
 // cleanup after the drain flushes buffered logs, and it has to run before the pod's
 // termination grace period ends in SIGKILL.
+func TestShutdownStreamDrainTimeoutReadsEnv(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", defaultShutdownStreamDrainTimeout},
+		{"240s", 240 * time.Second},
+		{" 4m ", 4 * time.Minute},
+		{"240", defaultShutdownStreamDrainTimeout},
+		{"0s", defaultShutdownStreamDrainTimeout},
+		{"-5s", defaultShutdownStreamDrainTimeout},
+	} {
+		t.Setenv("BIFROST_SHUTDOWN_DRAIN_TIMEOUT", tc.env)
+		if got := shutdownStreamDrainTimeout(); got != tc.want {
+			t.Errorf("BIFROST_SHUTDOWN_DRAIN_TIMEOUT=%q: got %s, want %s", tc.env, got, tc.want)
+		}
+	}
+}
+
 func TestDrainHTTPServerBoundsLongStreams(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)

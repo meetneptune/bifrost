@@ -4275,7 +4275,7 @@ func (s *BifrostHTTPServer) Start() error {
 		}
 		// Perform graceful shutdown. The cleanup budget starts after the drain, so a long
 		// stream cannot use up the time the logging plugin has to flush.
-		if err := drainHTTPServer(s.Server, shutdownStreamDrainTimeout); err != nil {
+		if err := drainHTTPServer(s.Server, shutdownStreamDrainTimeout()); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
@@ -4379,14 +4379,30 @@ func (s *BifrostHTTPServer) Start() error {
 }
 
 // Shutdown budgets. Kubernetes sends SIGTERM after the preStop hook and SIGKILL when the
-// termination grace period ends; the meetneptune deploy gives 120s with a 15s preStop,
-// leaving 105s. Streams get shutdownStreamDrainTimeout to finish, then the cleanup that
-// flushes buffered logs (the logging plugin's drain is itself capped at 30s) gets
+// termination grace period ends. Streams get the drain timeout to finish, then the cleanup
+// that flushes buffered logs (the logging plugin's drain is itself capped at 30s) gets
 // shutdownCleanupTimeout of its own, so a long stream cannot use up the flush's time.
+// BIFROST_SHUTDOWN_DRAIN_TIMEOUT (a Go duration such as "240s") sets the drain; size it so
+// preStop + drain + shutdownCleanupTimeout fits inside the grace period.
 const (
-	shutdownStreamDrainTimeout = 60 * time.Second
-	shutdownCleanupTimeout     = 35 * time.Second
+	defaultShutdownStreamDrainTimeout = 60 * time.Second
+	shutdownCleanupTimeout            = 35 * time.Second
 )
+
+// shutdownStreamDrainTimeout returns the drain set by BIFROST_SHUTDOWN_DRAIN_TIMEOUT, or the
+// default when it is unset or not a positive duration.
+func shutdownStreamDrainTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("BIFROST_SHUTDOWN_DRAIN_TIMEOUT"))
+	if raw == "" {
+		return defaultShutdownStreamDrainTimeout
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		logger.Warn("ignoring BIFROST_SHUTDOWN_DRAIN_TIMEOUT %q: want a positive duration such as 240s; using %s", raw, defaultShutdownStreamDrainTimeout)
+		return defaultShutdownStreamDrainTimeout
+	}
+	return d
+}
 
 // drainHTTPServer stops srv accepting connections and waits up to timeout for in-flight
 // requests, long streams included, to finish.

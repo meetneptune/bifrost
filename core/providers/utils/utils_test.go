@@ -4530,23 +4530,11 @@ func TestSetStreamSpanAttribute(t *testing.T) {
 }
 
 func BenchmarkSetStreamSpanAttribute(b *testing.B) {
-	b.Run("no tracer", func(b *testing.B) {
-		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		b.ReportAllocs()
-		for b.Loop() {
-			SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
-		}
-	})
-	b.Run("deferred span", func(b *testing.B) {
-		tracer := &deferredAttrTracer{parked: map[string]string{"trace-1": "llm-span"}, attrs: map[string]map[string]any{}}
-		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
-		b.ReportAllocs()
-		for b.Loop() {
-			SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
-		}
-	})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
+	}
 }
 
 // A provider-injected tool loop chains several upstream streams into one client stream.

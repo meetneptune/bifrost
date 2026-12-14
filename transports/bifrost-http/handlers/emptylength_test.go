@@ -109,7 +109,7 @@ func TestStallLogLineCarriesIDsAndTokensButNoContent(t *testing.T) {
 	warnings := captureWarnings(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req_123")
-	ctx.SetValue(chatSessionKeyCtxKey{}, "ses_abc")
+	ctx.SetValue(chatStreamInfoCtxKey{}, chatStreamInfo{sessionKey: "ses_abc"})
 	g := &emptyLengthGuard{}
 	_ = g.check(reasoningChunk("secret plan"))
 	g.model = "gemini-4-neon"
@@ -129,5 +129,32 @@ func TestStallLogLineCarriesIDsAndTokensButNoContent(t *testing.T) {
 	}
 	if strings.Contains(got, "secret plan") || strings.Contains(got, "Error reading stream") {
 		t.Errorf("log line %q leaks content", got)
+	}
+}
+
+// TestEmptyLengthGuardLeavesMultiChoiceStreamsAlone pins that one choice's empty length finish does not end
+// an n>1 stream: the guard is off when the request asks for several choices, and turns itself off when it
+// sees a second choice index.
+func TestEmptyLengthGuardLeavesMultiChoiceStreamsAlone(t *testing.T) {
+	g := emptyLengthGuard{disabled: true}
+	if g.check(lengthFinishChunk()) != nil {
+		t.Fatal("an n>1 request must not get the empty-length error")
+	}
+	var seen emptyLengthGuard
+	sibling := contentChunk("answer")
+	sibling.BifrostChatResponse.Choices[0].Index = 1
+	if seen.check(sibling) != nil || seen.check(lengthFinishChunk()) != nil {
+		t.Fatal("a stream with a second choice must not get the empty-length error")
+	}
+}
+
+func TestEmptyLengthErrorKeepsRawDiagnostics(t *testing.T) {
+	var g emptyLengthGuard
+	chunk := lengthFinishChunk()
+	chunk.BifrostChatResponse.ExtraFields.RawRequest = "raw-req"
+	chunk.BifrostChatResponse.ExtraFields.RawResponse = "raw-resp"
+	err := g.check(chunk)
+	if err == nil || err.ExtraFields.RawRequest != "raw-req" || err.ExtraFields.RawResponse != "raw-resp" {
+		t.Fatalf("want raw request and response kept on the error; got %+v", err)
 	}
 }

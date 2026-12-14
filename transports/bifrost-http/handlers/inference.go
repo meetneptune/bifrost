@@ -2291,8 +2291,12 @@ func (h *CompletionHandler) handleStreamingChatCompletion(ctx *fasthttp.RequestC
 	// Use the cancellable context from ConvertToBifrostContext
 	// See router.go for detailed explanation of why we need a cancellable context
 
-	if req.Params != nil && req.Params.PromptCacheKey != nil {
-		bifrostCtx.SetValue(chatSessionKeyCtxKey{}, *req.Params.PromptCacheKey)
+	if req.Params != nil {
+		info := chatStreamInfo{multiChoice: req.Params.N != nil && *req.Params.N > 1}
+		if req.Params.PromptCacheKey != nil {
+			info.sessionKey = *req.Params.PromptCacheKey
+		}
+		bifrostCtx.SetValue(chatStreamInfoCtxKey{}, info)
 	}
 	getStream := func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		return h.client.ChatCompletionStreamRequest(bifrostCtx, req)
@@ -2518,7 +2522,8 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// a client keyed on the marker that the stream finished normally — the exact
 		// ambiguity that let truncated upstream streams look successful (#5546).
 		var sawErrorChunk bool
-		var emptyOutputGuard emptyLengthGuard
+		streamInfo, _ := bifrostCtx.Value(chatStreamInfoCtxKey{}).(chatStreamInfo)
+		emptyOutputGuard := emptyLengthGuard{disabled: streamInfo.multiChoice}
 
 		// Process streaming responses
 		for chunk := range stream {

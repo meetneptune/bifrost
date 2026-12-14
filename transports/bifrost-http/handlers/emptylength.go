@@ -19,13 +19,21 @@ const EmptyLengthErrorMessage = "The model used its whole output budget on think
 // streamIdleTimeoutOutcome names an upstream stream idle timeout in the stall log line.
 const streamIdleTimeoutOutcome = "stream_idle_timeout"
 
-// chatSessionKeyCtxKey carries the request's prompt_cache_key (a short string) to the stream producer for logging.
-type chatSessionKeyCtxKey struct{}
+// chatStreamInfoCtxKey carries a chatStreamInfo from the chat handler to the stream producer.
+type chatStreamInfoCtxKey struct{}
+
+// chatStreamInfo is what the stream producer needs from a chat request: its prompt_cache_key for the
+// stall log line, and whether it asked for more than one choice, which turns the empty-length guard off.
+type chatStreamInfo struct {
+	sessionKey  string
+	multiChoice bool
+}
 
 // emptyLengthGuard watches a chat completion stream for visible output (content, refusal, tool calls, audio or
 // images; reasoning does not count) and keeps the model and the latest usage for the stall log line.
 // The zero value is ready to use.
 type emptyLengthGuard struct {
+	disabled         bool // set for n>1 streams, where one choice's length finish does not end the stream
 	sawVisibleOutput bool
 	model            string
 	usage            *schemas.BifrostLLMUsage
@@ -34,7 +42,7 @@ type emptyLengthGuard struct {
 // check returns the error to send in place of chunk when chunk ends the stream on finish_reason "length"
 // and no earlier chunk, nor this one, carried visible output. It returns nil for every other chunk.
 func (g *emptyLengthGuard) check(chunk *schemas.BifrostStreamChunk) *schemas.BifrostError {
-	if chunk == nil || chunk.BifrostChatResponse == nil {
+	if g.disabled || chunk == nil || chunk.BifrostChatResponse == nil {
 		return nil
 	}
 	resp := chunk.BifrostChatResponse
@@ -47,6 +55,11 @@ func (g *emptyLengthGuard) check(chunk *schemas.BifrostStreamChunk) *schemas.Bif
 	endsOnLength := false
 	for i := range resp.Choices {
 		choice := &resp.Choices[i]
+		if choice.Index != 0 {
+			// More than one choice is streaming; a sibling may still answer.
+			g.disabled = true
+			return nil
+		}
 		if choice.ChatStreamResponseChoice != nil && hasVisibleDelta(choice.ChatStreamResponseChoice.Delta) {
 			g.sawVisibleOutput = true
 		}
@@ -68,6 +81,8 @@ func (g *emptyLengthGuard) check(chunk *schemas.BifrostStreamChunk) *schemas.Bif
 		ExtraFields: schemas.BifrostErrorExtraFields{
 			RequestType: schemas.ChatCompletionStreamRequest,
 			Provider:    resp.ExtraFields.Provider,
+			RawRequest:  resp.ExtraFields.RawRequest,
+			RawResponse: resp.ExtraFields.RawResponse,
 		},
 	}
 }
@@ -101,7 +116,7 @@ func logChatStreamStall(bifrostCtx *schemas.BifrostContext, g *emptyLengthGuard,
 		return
 	}
 	requestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyRequestID).(string)
-	sessionKey, _ := bifrostCtx.Value(chatSessionKeyCtxKey{}).(string)
+	info, _ := bifrostCtx.Value(chatStreamInfoCtxKey{}).(chatStreamInfo)
 	model := g.model
 	if model == "" {
 		model = err.ExtraFields.OriginalModelRequested
@@ -119,7 +134,7 @@ func logChatStreamStall(bifrostCtx *schemas.BifrostContext, g *emptyLengthGuard,
 		}
 	}
 	logger.Warn("chat stream ended without an answer: outcome=%s request_id=%s provider=%s model=%s prompt_cache_key=%s prompt_tokens=%d completion_tokens=%d reasoning_tokens=%d visible_output=%t",
-		outcome, requestID, err.ExtraFields.Provider, model, sessionKey, prompt, completion, reasoning, g.sawVisibleOutput)
+		outcome, requestID, err.ExtraFields.Provider, model, info.sessionKey, prompt, completion, reasoning, g.sawVisibleOutput)
 }
 
 func hasVisibleDelta(d *schemas.ChatStreamResponseChoiceDelta) bool {

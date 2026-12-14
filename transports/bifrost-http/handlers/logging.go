@@ -35,6 +35,7 @@ import (
 type LoggingHandler struct {
 	logManager                     logging.LogManager
 	redactedKeysManager            RedactedKeysManager
+	userAgentMappingReloader       UserAgentMappingReloader // optional; nil skips the matcher reload after a mapping write
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
@@ -418,11 +419,27 @@ type MCPLogRedactionMappingResolver interface {
 }
 
 // NewLoggingHandler creates a new logging handler instance
-func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager RedactedKeysManager, config *lib.Config) *LoggingHandler {
+func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager RedactedKeysManager, userAgentMappingReloader UserAgentMappingReloader, config *lib.Config) *LoggingHandler {
 	return &LoggingHandler{
-		logManager:          logManager,
-		redactedKeysManager: redactedKeysManager,
-		config:              config,
+		logManager:               logManager,
+		redactedKeysManager:      redactedKeysManager,
+		userAgentMappingReloader: userAgentMappingReloader,
+		config:                   config,
+	}
+}
+
+// UserAgentMappingReloader refreshes the custom User-Agent matcher after a mapping write.
+type UserAgentMappingReloader interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// reloadUserAgentMappings logs a failed reload instead of failing a write that already committed.
+func (h *LoggingHandler) reloadUserAgentMappings(ctx context.Context) {
+	if h.userAgentMappingReloader == nil {
+		return
+	}
+	if err := h.userAgentMappingReloader.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
+		logger.Warn("user agent mapping saved but matcher reload failed: %v", err)
 	}
 }
 
@@ -454,6 +471,7 @@ func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.POST("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.createUserAgentMapping, middlewares...))
 	r.PUT("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.updateUserAgentMapping, middlewares...))
 	r.DELETE("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.deleteUserAgentMapping, middlewares...))
+	r.GET("/api/logs/app-icons", lib.ChainMiddlewares(h.listAppIcons, middlewares...))
 	r.GET("/api/logs/{id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogByID), middlewares...))
 	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.searchLogs), middlewares...))
 	r.GET("/api/logs/{id}/trace", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogTrace), middlewares...))
@@ -504,6 +522,39 @@ func (h *LoggingHandler) listUserAgentMappings(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{"mappings": mappings})
 }
 
+// AppIcon is a custom app logo, without the mapping pattern that produced the label.
+type AppIcon struct {
+	App      string `json:"app"`
+	Logo     []byte `json:"logo"`
+	LogoMime string `json:"logo_mime"`
+}
+
+// listAppIcons returns the uploaded logo for each custom app label, first mapping wins.
+func (h *LoggingHandler) listAppIcons(ctx *fasthttp.RequestCtx) {
+	mappings, err := h.logManager.ListUserAgentMappings(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to list app icons: %v", err))
+		return
+	}
+	SendJSON(ctx, map[string]any{"icons": appIconsFromMappings(mappings)})
+}
+
+func appIconsFromMappings(mappings []logstore.UserAgentMapping) []AppIcon {
+	icons := make([]AppIcon, 0, len(mappings))
+	seen := make(map[string]struct{}, len(mappings))
+	for _, m := range mappings {
+		if m.App == "" || len(m.Logo) == 0 || m.LogoMime == nil || *m.LogoMime == "" {
+			continue
+		}
+		if _, ok := seen[m.App]; ok {
+			continue
+		}
+		seen[m.App] = struct{}{}
+		icons = append(icons, AppIcon{App: m.App, Logo: m.Logo, LogoMime: *m.LogoMime})
+	}
+	return icons
+}
+
 // createUserAgentMapping validates and creates a client identification mapping.
 func (h *LoggingHandler) createUserAgentMapping(ctx *fasthttp.RequestCtx) {
 	var mapping logstore.UserAgentMapping
@@ -520,6 +571,7 @@ func (h *LoggingHandler) createUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to create user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if created != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.created", "user_agent_mapping", created.ID, created.App, nil, auditUserAgentMapping(created))
 	}
@@ -552,6 +604,7 @@ func (h *LoggingHandler) updateUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if updated != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.updated", "user_agent_mapping", id, updated.App, auditUserAgentMapping(before), auditUserAgentMapping(updated))
 	}
@@ -574,6 +627,7 @@ func (h *LoggingHandler) deleteUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	targetName := id
 	if before != nil && before.App != "" {
 		targetName = before.App
@@ -857,10 +911,15 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -1065,6 +1124,7 @@ var logSearchStrictParams = []struct {
 	{"min_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"max_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"missing_cost_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
+	{"safeguard_classifier_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
 	// ResolvePeriod returns a nil start only for a period it does not recognise; an
 	// unknown timezone falls back to UTC instead, so it is not checked here.
 	{"period", func(v string) error {
@@ -1103,7 +1163,7 @@ var logSearchParams = map[string]bool{
 	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
 	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
 	"timezone": true, "min_latency": true, "max_latency": true, "min_tokens": true,
-	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true,
+	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true, "safeguard_classifier_only": true,
 	"cache_hit_types": true, "content_search": true, "request_id": true,
 	"roots_only": true, "group_sessions": true, "fallback_hops_only": true,
 }
@@ -1381,10 +1441,15 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -1557,12 +1622,22 @@ func parseToolCallNamesFilter(ctx *fasthttp.RequestCtx, filters *logstore.Search
 	}
 }
 
-// parseGuardrailOutcomesFilter reads the comma-separated guardrail_outcomes
-// query param ("blocked", "detected") into filters. Shared like
-// parseToolCallNamesFilter so the guardrail incidents list and its counts agree.
-func parseGuardrailOutcomesFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
-	if outcomes := string(ctx.QueryArgs().Peek("guardrail_outcomes")); outcomes != "" {
-		filters.GuardrailOutcomes = parseCommaSeparated(outcomes)
+// parseGuardrailFilters reads the comma-separated guardrail query params into
+// filters: guardrail_outcomes ("blocked", "detected") and the guardrail match
+// filters (guardrail_actions, guardrail_rule_ids, guardrail_profile_ids,
+// guardrail_phases). Shared like parseToolCallNamesFilter so the guardrail
+// incidents list and its counts agree.
+func parseGuardrailFilters(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
+	for param, target := range map[string]*[]string{
+		"guardrail_outcomes":    &filters.GuardrailOutcomes,
+		"guardrail_actions":     &filters.GuardrailActions,
+		"guardrail_rule_ids":    &filters.GuardrailRuleIDs,
+		"guardrail_profile_ids": &filters.GuardrailProfileIDs,
+		"guardrail_phases":      &filters.GuardrailPhases,
+	} {
+		if values := string(ctx.QueryArgs().Peek(param)); values != "" {
+			*target = parseCommaSeparated(values)
+		}
 	}
 }
 
@@ -1701,10 +1776,15 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
-	parseGuardrailOutcomesFilter(ctx, filters)
+	parseGuardrailFilters(ctx, filters)
 	if contentSearch := string(ctx.QueryArgs().Peek("content_search")); contentSearch != "" {
 		filters.ContentSearch = contentSearch
 	}
@@ -1763,7 +1843,7 @@ func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
 // getLogsModelHistogram handles GET /api/logs/histogram/models - Get time-bucketed model usage with success/error breakdown
 func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
-	if filters == nil {
+	if filters == nil || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
@@ -2022,13 +2102,29 @@ func ParseRankingLimit(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 	return true
 }
 
+// ParseModelGroupBy reads the group_by query param into filters.ModelGroupBy;
+// on an invalid value it writes a 400 and returns false.
+func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) bool {
+	switch groupBy := logstore.ModelGroupBy(ctx.QueryArgs().Peek("group_by")); groupBy {
+	case logstore.ModelGroupByModelProvider, logstore.ModelGroupByModel:
+		filters.ModelGroupBy = groupBy
+		return true
+	case "model_provider":
+		filters.ModelGroupBy = logstore.ModelGroupByModelProvider
+		return true
+	default:
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid group_by: %s. Expected model or model_provider", groupBy))
+		return false
+	}
+}
+
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 
@@ -2270,7 +2366,7 @@ const dashboardMCPTopToolsLimit = 10
 // rankings endpoints (period OR start_time/end_time, providers, models, status,
 // virtual_key_ids, team_ids, etc., plus metadata_<key> filters) and the MCP
 // filter params (tool_names, server_labels), plus the ranking row-cap params
-// (limit, all). Filters are parsed once and the
+// (limit, all) and the model grouping param (group_by). Filters are parsed once and the
 // histogram bucket size is derived once from the resolved time range, so every
 // section is computed against an identical window. All sub-queries run
 // concurrently; if any fails the whole request fails, so consumers always get a
@@ -2280,7 +2376,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)

@@ -48,7 +48,7 @@ func TestIsContentAttributeCoversCanonicalSet(t *testing.T) {
 	}
 
 	// Metadata must survive.
-	for _, key := range []string{schemas.AttrRequestModel, schemas.AttrProviderName, schemas.AttrTotalTokens} {
+	for _, key := range []string{schemas.AttrRequestModel, schemas.AttrProviderName, schemas.AttrTotalTokens, schemas.AttrGeminiStreamFunctionCallArguments} {
 		if schemas.IsContentAttribute(key) {
 			t.Errorf("IsContentAttribute(%q) = true, want false — metadata must not be stripped as content", key)
 		}
@@ -67,6 +67,8 @@ func TestConvertAttributesStripsContentAllSpans(t *testing.T) {
 		schemas.AttrRequestModel:      "gpt-4o-mini",
 		schemas.AttrProviderName:      "openai",
 		schemas.AttrTotalTokens:       int64(42),
+
+		schemas.AttrGeminiStreamFunctionCallArguments: "applied",
 	}
 
 	// Content logging enabled: everything is present.
@@ -84,7 +86,7 @@ func TestConvertAttributesStripsContentAllSpans(t *testing.T) {
 			t.Errorf("content attribute %q survived disableContentLogging", gone)
 		}
 	}
-	for _, keep := range []string{schemas.AttrRequestModel, schemas.AttrProviderName, schemas.AttrTotalTokens} {
+	for _, keep := range []string{schemas.AttrRequestModel, schemas.AttrProviderName, schemas.AttrTotalTokens, schemas.AttrGeminiStreamFunctionCallArguments} {
 		if _, ok := stripped[keep]; !ok {
 			t.Errorf("metadata attribute %q was dropped by disableContentLogging", keep)
 		}

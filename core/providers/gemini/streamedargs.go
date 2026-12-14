@@ -28,6 +28,18 @@ func DefaultStreamFunctionCallArguments(model string) bool {
 	return isGemini3Plus(model) && !strings.Contains(strings.ToLower(model), "gemini-3.1-flash-lite")
 }
 
+// Outcomes ApplyStreamFunctionCallArguments reports, recorded on the stream's LLM span.
+const (
+	StreamArgsApplied                = "applied"
+	StreamArgsBuiltinTool            = "builtin_tool"
+	StreamArgsUnsafePropertyName     = "unsafe_property_name"
+	StreamArgsToolChoiceNone         = "tool_choice_none"
+	StreamArgsEagerOff               = "eager_off"
+	StreamArgsGenAINotAsked          = "genai_not_asked"
+	StreamArgsModelUnsupported       = "model_unsupported"
+	StreamArgsNoFunctionDeclarations = "no_function_declarations"
+)
+
 // ApplyStreamFunctionCallArguments asks Vertex to stream function call arguments on a
 // streaming generateContent request. Vertex rejects the flag next to any built-in tool, and
 // writes object keys raw into piece paths, so it is set only when every tool is a plain
@@ -36,19 +48,24 @@ func DefaultStreamFunctionCallArguments(model string) bool {
 // it. On other routes eagerInputStreamingOff turns it off: the caller sets it when every
 // function tool sets eager_input_streaming false, Bedrock's rule for its request-wide beta.
 // The field is only ever written true; a request that does not qualify is left untouched.
-func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGenerationRequest, caps schemas.ModelCaps, eagerInputStreamingOff bool) {
-	if req == nil || len(req.Tools) == 0 || eagerInputStreamingOff {
-		return
+// It returns StreamArgsApplied or the StreamArgs* reason it was skipped, and "" for a
+// request without tools.
+func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGenerationRequest, caps schemas.ModelCaps, eagerInputStreamingOff bool) string {
+	if req == nil || len(req.Tools) == 0 {
+		return ""
+	}
+	if eagerInputStreamingOff {
+		return StreamArgsEagerOff
 	}
 	if asked, recorded := streamFunctionCallArgumentsChoice(ctx); recorded && !asked {
-		return
+		return StreamArgsGenAINotAsked
 	}
 	if req.ToolConfig != nil && req.ToolConfig.FunctionCallingConfig != nil &&
 		req.ToolConfig.FunctionCallingConfig.Mode == FunctionCallingConfigModeNone {
-		return
+		return StreamArgsToolChoiceNone
 	}
 	if !caps.SupportsStreamFunctionCallArguments(DefaultStreamFunctionCallArguments(caps.Model())) {
-		return
+		return StreamArgsModelUnsupported
 	}
 	declarations := 0
 	for i := range req.Tools {
@@ -56,20 +73,20 @@ func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGe
 		if tool.Retrieval != nil || tool.GoogleSearch != nil || tool.GoogleSearchRetrieval != nil ||
 			tool.EnterpriseWebSearch != nil || tool.GoogleMaps != nil || tool.URLContext != nil ||
 			tool.ComputerUse != nil || tool.CodeExecution != nil {
-			return
+			return StreamArgsBuiltinTool
 		}
 		for _, fd := range tool.FunctionDeclarations {
 			if fd == nil {
 				continue
 			}
 			if !geminiStreamableParameters(fd) {
-				return
+				return StreamArgsUnsafePropertyName
 			}
 			declarations++
 		}
 	}
 	if declarations == 0 {
-		return
+		return StreamArgsNoFunctionDeclarations
 	}
 	if req.ToolConfig == nil {
 		req.ToolConfig = &ToolConfig{}
@@ -78,6 +95,7 @@ func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGe
 		req.ToolConfig.FunctionCallingConfig = &FunctionCallingConfig{}
 	}
 	req.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments = new(true)
+	return StreamArgsApplied
 }
 
 // geminiStreamFunctionCallArgumentsKey holds whether a /genai client set

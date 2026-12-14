@@ -1127,6 +1127,10 @@ const (
 	AttrTools               = "gen_ai.request.tools"
 	AttrTruncation          = "gen_ai.request.truncation"
 
+	// AttrGeminiStreamFunctionCallArguments is "applied" or why a Vertex Gemini stream did
+	// not ask for streamed function call arguments.
+	AttrGeminiStreamFunctionCallArguments = "gen_ai.request.gemini.stream_function_call_arguments"
+
 	// Responses API Response Attributes
 	AttrRespInclude          = "gen_ai.responses.include"
 	AttrRespMaxOutputTokens  = "gen_ai.responses.max_output_tokens"

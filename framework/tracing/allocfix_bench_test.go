@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -283,5 +284,25 @@ func BenchmarkAddStreamingChunk_SteadyState(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tracer.AddStreamingChunk(traceID, chunk)
+	}
+}
+
+// SetStreamSpanAttribute runs once per Vertex Gemini stream request with tools.
+func BenchmarkSetStreamSpanAttribute_DeferredLLMSpan(b *testing.B) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+	_, handle := tracer.StartSpan(ctx, "chat gemini-4-neon", schemas.SpanKindLLMCall)
+	tracer.StoreDeferredSpan(traceID, handle)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		providerUtils.SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
 	}
 }

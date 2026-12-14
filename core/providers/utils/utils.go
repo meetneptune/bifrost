@@ -2790,6 +2790,23 @@ func StartScopedPhaseSpan(ctx *schemas.BifrostContext, name string) (schemas.Tra
 	return t, h, func() { ctx.SetValue(schemas.BifrostContextKeySpanID, prev) }
 }
 
+// SetStreamSpanAttribute sets an attribute on a stream's LLM span, which the core stores as
+// the trace's deferred span before calling the provider. Nil-safe: it does nothing without a
+// tracer, a trace ID or a deferred span.
+func SetStreamSpanAttribute(ctx context.Context, key string, value any) {
+	t, ok := ctx.Value(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+	if !ok || t == nil {
+		return
+	}
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	if traceID == "" {
+		return
+	}
+	if h := t.GetDeferredSpanHandle(traceID); h != nil {
+		t.SetAttribute(h, key, value)
+	}
+}
+
 // CheckContextAndGetRequestBody returns the raw request body when the context asks for it,
 // and otherwise converts the request with requestConverter and marshals the result.
 //

@@ -1143,6 +1143,24 @@ func geminiResponsesStatus(stopReason string) (*string, *schemas.ResponsesRespon
 	return &status, details
 }
 
+// geminiToolTurnStopReason converts finishReason, reporting tool_calls for a turn that hands
+// the caller a tool call. Gemini has no tool finish reason and ends such a turn with STOP, as
+// the chat conversion also handles. Only a clean STOP qualifies: error reasons such as
+// MALFORMED_FUNCTION_CALL also convert to "stop" but can leave a half-streamed call in output.
+// Gemini's only tool_search_call is the caller's client tool_search.
+func geminiToolTurnStopReason(finishReason FinishReason, output []schemas.ResponsesMessage) string {
+	stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+	if finishReason != FinishReasonStop {
+		return stopReason
+	}
+	for i := range output {
+		if t := output[i].Type; t != nil && (*t == schemas.ResponsesMessageTypeFunctionCall || *t == schemas.ResponsesMessageTypeToolSearchCall) {
+			return string(schemas.BifrostFinishReasonToolCalls)
+		}
+	}
+	return stopReason
+}
+
 // promptBlockError returns the Responses error for a prompt Gemini refused before generating
 // (promptFeedback.blockReason set, no candidates), or nil when the prompt was not blocked.
 // invalid_prompt is OpenAI's ResponseError code for a refused prompt.
@@ -1749,10 +1767,40 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
+// marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
+// Gemini and Vertex both reject.
+func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
+	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	if err != nil || !bound {
+		return raw, err
+	}
+	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+		return params, nil
+	}
+	raw, err := providerUtils.MarshalSorted(params)
+	if err != nil {
+		return nil, err
+	}
+	out := schemas.BoundRecursiveToolSchemaMaps(raw)
+	if bytes.Equal(out, raw) {
+		return params, nil
+	}
+	var bounded schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(out, &bounded); err != nil {
+		return nil, err
+	}
+	return &bounded, nil
+}
+
 // convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
 // root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
 // every function-calling mode; a schema with root properties is sent as declared.
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot bool) ([]Tool, error) {
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot, bound bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1764,11 +1812,11 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot bo
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(tool.Function.Parameters, flattenRoot && tool.Function.Parameters.Properties.Len() == 0))
+				raw, err := marshalGeminiToolParameters(tool.Function.Parameters, flattenRoot, bound)
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}
-				fd.ParametersJSONSchema = json.RawMessage(raw)
+				fd.ParametersJSONSchema = raw
 			}
 			if tool.Function.Description != nil {
 				fd.Description = *tool.Function.Description
@@ -3538,6 +3586,7 @@ func ConvertGeminiLogprobsResultToBifrost(result *LogprobsResult) *schemas.Bifro
 // application/pdf, which sent a lie upstream for non-PDF content; filedata_mime_test.go pins that
 // bug shut. Reading an extension the caller already wrote is not the same as inventing a type, so
 // an extensionless URI - notably the Files API form https://.../v1beta/files/abc - still yields "".
+// The one exception is a YouTube URL, which Gemini only reads as a video: it yields video/mp4.
 //
 // The table is explicit rather than mime.TypeByExtension because that consults the host's
 // /etc/mime.types and appends charset parameters, making the wire format depend on the machine
@@ -3575,19 +3624,54 @@ func mimeTypeFromURI(uri string) string {
 	}
 	// Strip query and fragment first: "report.pdf?sig=abc" must still resolve, and a "." inside a
 	// query value must not be mistaken for the extension.
-	if i := strings.IndexAny(uri, "?#"); i >= 0 {
-		uri = uri[:i]
+	name := uri
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
 	}
 	// Only the LAST path segment can carry the extension. Without this, a versioned directory such
 	// as "/v1.2/files/abc" would look like an ".2/files/abc" extension.
-	if i := strings.LastIndex(uri, "/"); i >= 0 {
-		uri = uri[i+1:]
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
 	}
-	dot := strings.LastIndex(uri, ".")
-	if dot < 0 {
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		if mimeType, ok := uriExtensionMIMETypes[strings.ToLower(name[dot:])]; ok {
+			return mimeType
+		}
+	}
+	if IsYouTubeHost(uriHost(uri)) {
+		return "video/mp4"
+	}
+	return ""
+}
+
+// uriHost returns an absolute URI's host without allocating: the authority after "://", minus any
+// userinfo and port. It returns "" when the URI has no scheme.
+func uriHost(uri string) string {
+	scheme, rest, ok := strings.Cut(uri, "://")
+	if !ok || scheme == "" || strings.ContainsAny(scheme, "/?#") {
 		return ""
 	}
-	return uriExtensionMIMETypes[strings.ToLower(uri[dot:])]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
+		rest = rest[:i]
+	}
+	return rest
+}
+
+// youTubeHosts are the hosts whose video URLs Gemini and Vertex read themselves from a fileUri.
+var youTubeHosts = map[string]bool{"youtube.com": true, "www.youtube.com": true, "m.youtube.com": true, "youtu.be": true}
+
+// IsYouTubeHost reports whether host is a YouTube host, compared case-insensitively.
+func IsYouTubeHost(host string) bool {
+	if len(host) > len("www.youtube.com") { // the longest entry; skips lowercasing and hashing other hosts
+		return false
+	}
+	return youTubeHosts[strings.ToLower(host)]
 }
 
 // schemaNeedsGeminiNormalization reports whether a raw JSON Schema contains any

@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "자동 모드 분류기",
 		"title": "공급자",
 		"configuredProviders": "구성된 공급자",
 		"selectProvider": "제공업체 선택",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "헤더로 요청별 재정의: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "원시 요청/응답 저장",
 			"storeRawHelp": "로그 레코드에 원시 요청 및 응답 페이로드를 유지해요.",
-			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "적용 대상",
+			"rawModeHelp": "위의 원시 요청/응답 설정을 모든 요청에 적용할지, 프로바이더에 도달한 뒤 실패한 요청에만 적용할지 선택합니다.",
+			"rawModeAll": "모든 요청",
+			"rawModeErrorsOnly": "실패한 요청만"
 		},
 		"openaiConfig": "OpenAI 구성",
 		"network": {
@@ -1293,6 +1298,10 @@
 		"sharedBudgetUser": "{{name}}에게 할당된 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
 		"sharedBudgetUserUnnamed": "이 사용자에게 할당된 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
 		"sharedBudgetOwner": "이 키를 소유한 팀, 사업부 또는 고객의 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
+		"profileCount_one": "프로필 {{count}}개",
+		"profileCount_other": "프로필 {{count}}개",
+		"profileNoBudget": "예산 없음",
+		"profilesTotalNote": "이 프로필 중 어느 것이든 이 키의 요청 비용을 지불할 수 있습니다. 모두 소진되어야 키가 중지됩니다.",
 		"noRateLimits": "비율 제한이 구성되지 않았어요.",
 		"basePlusOverride": "기본 {{base}} + {{override}} 재정의",
 		"cyclesRemaining": "{{count}} 사이클 남음",
@@ -1641,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "출력 / 표준 음성 오디오 토큰 (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "입력 / 맞춤 음성 오디오 토큰 (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "출력 / 맞춤 음성 오디오 토큰 (Voice Live)",
+			"output_cost_per_avatar_second": "출력 / 아바타 초",
+			"output_cost_per_custom_avatar_second": "출력 / 맞춤 아바타 초",
 			"output_cost_per_video_token": "출력 / 비디오 토큰",
 			"input_cost_per_image_token": "입력 / 이미지 토큰",
 			"input_cost_per_image": "입력 / 이미지",
@@ -2152,8 +2163,8 @@
 				"estimateBackfill_one": "제안을 켜기 전의 요청 {{count}}개를 먼저 로그에서 임베딩합니다.",
 				"estimateBackfill_other": "제안을 켜기 전의 요청 {{count}}개를 먼저 로그에서 임베딩합니다.",
 				"estimateBackfillUnknown": "제안을 켜기 전의 이전 요청은 먼저 로그에서 임베딩될 수 있습니다. 그 수는 계산할 수 없었습니다.",
-				"captureUnavailableEmbedded": "제안에는 Weaviate, Qdrant, Redis, Pinecone 같은 공유 벡터 저장소가 필요합니다. 이 게이트웨이의 벡터 저장소는 각 게이트웨이의 메모리에 벡터를 보관하는 Chromem이므로 제안용 요청이 수집되지 않습니다.",
-				"captureUnavailableNone": "제안에는 수집한 요청을 보관할 Weaviate, Qdrant, Redis, Pinecone 같은 공유 벡터 저장소가 필요합니다. 구성된 저장소가 없으므로 제안용 요청이 수집되지 않습니다.",
+				"captureUnavailableEmbedded": "제안에는 Weaviate, Qdrant, Redis, Pinecone, pgvector 같은 공유 벡터 저장소가 필요합니다. 이 게이트웨이의 벡터 저장소는 각 게이트웨이의 메모리에 벡터를 보관하는 Chromem이므로 제안용 요청이 수집되지 않습니다.",
+				"captureUnavailableNone": "제안에는 수집한 요청을 보관할 Weaviate, Qdrant, Redis, Pinecone, pgvector 같은 공유 벡터 저장소가 필요합니다. 구성된 저장소가 없으므로 제안용 요청이 수집되지 않습니다.",
 				"runInBackground": "게이트웨이 안에서 요청 경로 밖의 백그라운드로 실행됩니다.",
 				"runStart": "실행 시작",
 				"stale": "이후 문구가 변경됨",

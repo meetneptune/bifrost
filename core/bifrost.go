@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -1085,7 +1086,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -5504,6 +5505,13 @@ func (bifrost *Bifrost) ComputeRawStorageForProvider(ctx *schemas.BifrostContext
 	return effectiveStore
 }
 
+// RawErrorsOnlyForProvider reports whether the provider's raw_request_response_mode is
+// errors_only, for callers that bypass the normal inference path (realtime sessions).
+func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvider) bool {
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	return err == nil && config != nil && config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+}
+
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
 // Call PostHookRunner for each streaming chunk, setting StreamEndIndicator on the final chunk.
 // Call Cleanup when done to release the pipeline back to the pool.
@@ -6547,7 +6555,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -7340,7 +7348,14 @@ func executeRequestWithRetries[T any](
 	// natural end of the function. Skipped when attempts == 0: the request
 	// never crossed core's retry-orchestration boundary, so there's nothing
 	// to record.
+	// The binding refusal a drop_block retry answered, kept so a retry the host also refuses
+	// returns this 400 rather than its own; the flag the retry set is cleared on the way out so
+	// a fallback or a reused context starts from the caller's own request.
+	var thinkingBindingErr *schemas.BifrostError
 	defer func() {
+		if thinkingBindingErr != nil {
+			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
+		}
 		if attempts <= 0 {
 			return
 		}
@@ -7403,6 +7418,10 @@ func executeRequestWithRetries[T any](
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false
+	// True iff the previous attempt was refused as "bound to a different conversation" and the
+	// next one goes out with thinking.block_binding "drop_block"; the payload changes, so there
+	// is nothing to wait out.
+	lastWasThinkingDropBlockRetry := false
 	// True once the request was re-sent with the synthetic structured-output tool; granted once.
 	forcedStructuredOutputTool := false
 	// True iff the previous attempt was a native structured-output request the provider rejected
@@ -7604,7 +7623,7 @@ func executeRequestWithRetries[T any](
 			// credential swap or a stripped replay.
 			ctxEnded := false
 			stage := "before retry dispatch"
-			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool) {
+			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasThinkingDropBlockRetry) {
 				backoff := calculateBackoff(attempts-1, config)
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
@@ -7948,7 +7967,9 @@ func executeRequestWithRetries[T any](
 		// returns false when there is nothing to strip, so the extra attempt is spent
 		// only on requests that carry a token. Runs once per request.
 		lastWasEncryptedContentStrip = false
-		if !shouldRetry && !strippedEncryptedContent && shouldStripReasoningAfterClientError(bifrostError) &&
+		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
+		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
+		if !shouldRetry && !strippedEncryptedContent && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) &&
 			stripUnverifiableReasoning(ctx, req) {
 			strippedEncryptedContent = true
 			lastWasEncryptedContentStrip = true
@@ -7960,6 +7981,20 @@ func executeRequestWithRetries[T any](
 				logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+		}
+
+		// A thinking block "bound to a different conversation" is resent once with
+		// thinking.block_binding "drop_block" (see shouldRetryThinkingWithDropBlock). The flag on
+		// the context is what the provider builders read, for this request only.
+		lastWasThinkingDropBlockRetry = false
+		if !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+			thinkingBindingErr = bifrostError
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+			lastWasThinkingDropBlockRetry = true
+			extraAttempts++
+			shouldRetry = true
+			logger.Warn("%s/%s refused a replayed thinking block as bound to a different conversation; retrying once with thinking.block_binding drop_block: %s", providerKey, model, errMessage)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Thinking block bound to a different conversation on %s/%s; re-sending once with thinking.block_binding drop_block", providerKey, model))
 		}
 
 		// A provider marks a native structured-output request whose schema it rejected; the same
@@ -8043,6 +8078,12 @@ func executeRequestWithRetries[T any](
 	// Terminal routing-engine log entry is emitted by the defer at the top of
 	// the function so it runs on every return path, including the early
 	// returns from key-selection or tracer-missing.
+
+	// A drop_block retry the host refused too returns the binding 400 it answered, which
+	// clients that heal act on; a transient failure keeps its own error.
+	if bifrostError != nil && thinkingBindingErr != nil && bifrostError.StatusCode != nil && *bifrostError.StatusCode == 400 {
+		bifrostError = thinkingBindingErr
+	}
 
 	// On final error, clear selected_key so it only reflects a key that actually served a successful response.
 	// The attempt trail is the authoritative record of which keys were tried.
@@ -8256,6 +8297,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	//   send_back_raw_request  — include raw request bytes in the client response.
 	//   send_back_raw_response — include raw response bytes in the client response.
 	//   store_raw_request_response — persist raw bytes in log records (logging plugin only).
+	//   raw_request_response_mode — "errors_only" limits all three to failed provider attempts,
+	//     except a side a per-request override asks for.
 	//
 	// Capture is enabled per-side whenever send-back OR store is requested for that side.
 	// Strip flags tell the response path to remove that side's bytes before the payload
@@ -8302,6 +8345,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	// Step 3: write all internal signals explicitly (never touch the user override keys).
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, captureReq)
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, captureResp)
+	// errors_only: the success helpers skip a captured side unless the request asked for it.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, dropReq)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, dropResp)
 	// Tells the logging plugin whether to persist raw bytes in log records.
@@ -9271,6 +9316,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {

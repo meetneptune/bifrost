@@ -515,13 +515,19 @@ func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 		return nil
 	}
 
-	decision, err := p.applyRoutingRules(ctx, req, scope)
-	if err != nil {
-		return err
+	// A safeguard classifier call keeps the classifier model the operator configured; rules and
+	// routers written for generation traffic do not apply to it. Access checks below still do.
+	var decision *rules.Decision
+	var chainFromRouter string
+	if req.SafeguardStage() == 0 {
+		var err error
+		if decision, err = p.applyRoutingRules(ctx, req, scope); err != nil {
+			return err
+		}
+		// Model routers run after the routing rules and before the virtual key's
+		// allowlist and load balancing, which must see the model they choose.
+		chainFromRouter = p.applyModelRouters(ctx, req, scope)
 	}
-	// Model routers run after the routing rules and before the virtual key's
-	// allowlist and load balancing, which must see the model they choose.
-	chainFromRouter := p.applyModelRouters(ctx, req, scope)
 
 	_, routedModel, routedFallbacks := req.GetRequestFields()
 	// Here and not in applyRoutingRules: the large-payload path routes a synthetic request and
@@ -695,7 +701,8 @@ func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
 		return
 	}
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	if sessionID == "" {
+	// Only a turn of the conversation sets the turn's tier; a side request routes on its own.
+	if sessionID == "" || claudeCodeSideRequest(ctx) {
 		return
 	}
 	// One request can be classified for a routing rule's complexity_tier and

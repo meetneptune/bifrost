@@ -89,6 +89,9 @@ const (
 // URL_REJECTED-REJECTED_FC_TOO_MANY_PENDING" after ~59s each: the server-side crawler is
 // undocumented best-effort and saturates. Inlining costs a download but is deterministic.
 //
+// YouTube -- forwarded for Gemini/Gemma. Vertex documents a YouTube video URL as a fileUri it
+// reads itself, and downloading one yields only the watch page, never the video.
+//
 // gs:// -- forwarded for Gemini/Gemma as fileData.fileUri. This is the documented form, it
 // resolves under the caller's own project IAM with no crawler involved, and it sidesteps
 // the 25 MiB inline cap, which is what makes multi-hundred-MB video inputs viable at all.
@@ -114,6 +117,9 @@ func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDispositi
 	}
 	switch parsed.Scheme {
 	case "http", "https":
+		if !isAnthropicFamily && gemini.IsYouTubeHost(parsed.Hostname()) {
+			return urlSourceForward
+		}
 		return urlSourceFetchHTTP
 	case "data":
 		return urlSourceForward
@@ -1151,6 +1157,22 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 				if request.Params != nil {
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
 				}
+				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							if tool.Function == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+				}
 				return reqBody, nil
 			},
 		)
@@ -1585,6 +1607,8 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		}
 
 		return response, nil
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponses(ctx, key, request)
 	} else {
 		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if err != nil {
@@ -1705,6 +1729,23 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 				if request.Params != nil {
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
 				}
+				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							// The tools Gemini declares: a function tool with no schema is still declared.
+							if tool.Type != schemas.ResponsesToolTypeFunction || tool.Name == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+				}
 				return reqBody, nil
 			},
 		)
@@ -1784,6 +1825,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	} else {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.ChatCompletionStream(
@@ -4913,8 +4956,11 @@ func (provider *VertexProvider) ModelRetrieve(ctx *schemas.BifrostContext, key s
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.ModelRetrieveRequest, provider.GetProviderKey())
 }
 
-// Compaction is not supported by the Vertex provider.
+// Compaction is served for openai publisher models only; Gemini and Claude have no compact endpoint on Vertex.
 func (provider *VertexProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
+	if request != nil && isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherCompaction(ctx, key, request)
+	}
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
 }
 

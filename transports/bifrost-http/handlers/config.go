@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -232,6 +233,7 @@ func (h *ConfigHandler) getConfig(ctx *fasthttp.RequestCtx) {
 	mapConfig["is_cache_connected"] = h.store.VectorStore != nil
 	mapConfig["is_logs_connected"] = h.store.LogsStore != nil
 	mapConfig["is_object_storage_connected"] = h.store.LogsStoreConfig != nil && h.store.LogsStoreConfig.ObjectStorage != nil
+	mapConfig["object_storage_tag_catalog"] = logstore.ObjectStorageTagCatalog()
 	// Fetching proxy config
 	if h.store.ConfigStore != nil {
 		proxyConfig, err := h.store.ConfigStore.GetProxyConfig(ctx)
@@ -373,9 +375,35 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_client_metadata_url %v", err))
 		return
 	}
+	payload.ClientConfig.MCPOAuthClientName = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientName)
+	payload.ClientConfig.MCPOAuthClientURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientURI)
+	payload.ClientConfig.MCPOAuthLogoURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthLogoURI)
+	if err := lib.ValidateMCPOAuthClientName(payload.ClientConfig.MCPOAuthClientName); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_name %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthClientURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_uri %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthLogoURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_logo_uri %v", err))
+		return
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.SkillsExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("skills_external_client_url %v", err))
 		return
+	}
+	_, objectStorageTagsSent := clientConfigFields["object_storage_tags"]
+	h.store.Mu.RLock()
+	storedObjectStorageTags := h.store.ClientConfig.ObjectStorageTags
+	h.store.Mu.RUnlock()
+	// Only a changed tag config is checked, so a save from another settings page is not blocked by an env var unset on this node.
+	if objectStorageTagsSent && !configstore.ObjectStorageTagsEqual(payload.ClientConfig.ObjectStorageTags, storedObjectStorageTags) {
+		if err := logstore.ValidateObjectStorageTags(payload.ClientConfig.ObjectStorageTags); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("object_storage_tags: %v", err))
+			return
+		}
 	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.A2AExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("a2a_external_client_url %v", err))
@@ -948,6 +976,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		model := payload.ClientConfig.SafeguardsClassifier
+		if !model.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		updatedConfig.SafeguardsClassifier = model
+	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
 	}
@@ -993,8 +1029,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AttributionHeaders = payload.ClientConfig.AttributionHeaders
 	}
 
-	// Handle RequiredHeaders changes (no restart needed - governance plugin reads via pointer)
-	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	// RequiredHeaders changes only when sent, so a save from another settings page keeps the
+	// header gate; null or [] clears it. No restart needed: the governance plugin reads it via pointer.
+	if _, present := clientConfigFields["required_headers"]; present {
+		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	}
 
 	// Handle LoggingHeaders changes (no restart needed - logging plugin reads via pointer)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
@@ -1062,8 +1101,22 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if _, present := clientConfigFields["mcp_client_metadata_url"]; present {
 		updatedConfig.MCPClientMetadataURL = payload.ClientConfig.MCPClientMetadataURL
 	}
+	// Copied only when sent, so a partial save keeps them; an empty value or null restores the default.
+	if _, present := clientConfigFields["mcp_oauth_client_name"]; present {
+		updatedConfig.MCPOAuthClientName = payload.ClientConfig.MCPOAuthClientName
+	}
+	if _, present := clientConfigFields["mcp_oauth_client_uri"]; present {
+		updatedConfig.MCPOAuthClientURI = payload.ClientConfig.MCPOAuthClientURI
+	}
+	if _, present := clientConfigFields["mcp_oauth_logo_uri"]; present {
+		updatedConfig.MCPOAuthLogoURI = payload.ClientConfig.MCPOAuthLogoURI
+	}
 	if _, present := clientConfigFields["skills_external_client_url"]; present {
 		updatedConfig.SkillsExternalClientURL = payload.ClientConfig.SkillsExternalClientURL
+	}
+	// No restart needed: the reload below applies the tags to later uploads.
+	if objectStorageTagsSent {
+		updatedConfig.ObjectStorageTags = payload.ClientConfig.ObjectStorageTags
 	}
 	if _, present := clientConfigFields["a2a_external_client_url"]; present {
 		updatedConfig.A2AExternalClientURL = payload.ClientConfig.A2AExternalClientURL

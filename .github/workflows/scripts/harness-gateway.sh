@@ -59,6 +59,8 @@ harness_seed_app_dir() {
 
 # harness_start_gateway <app_dir> <port> <log_file>
 harness_start_gateway() {
+  # Fixed, non-secret value the profile's harness-relay-* relay reads through an env. extra header.
+  export RELAY_E2E_HEADER="relay-e2e-header-value"
   local app_dir="$1" port="$2" log_file="$3"
   local base_url="http://localhost:$port"
 

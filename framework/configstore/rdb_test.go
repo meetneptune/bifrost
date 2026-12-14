@@ -15,6 +15,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -76,6 +77,8 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 	require.NoError(t, err, "Failed to migrate test database")
 	require.NoError(t, migrationAddAgentGatewayTables(context.Background(), db, testMigrationLogger), "Failed to migrate Agent Gateway tables")
 	require.NoError(t, migrationAddRelaysTables(context.Background(), db, testMigrationLogger), "Failed to migrate relay tables")
+	require.NoError(t, migrationAddRelayRoutesTable(context.Background(), db, testMigrationLogger), "Failed to migrate relay route table")
+	require.NoError(t, migrationAddRelayGrantRoutesColumn(context.Background(), db, testMigrationLogger), "Failed to migrate relay grant routes")
 
 	// Virtual MCP tables (separate call: the in-batch AutoMigrate above does not create
 	// enterprise_mcp_tool_groups reliably). MCP client create now cross-checks slugs against them.
@@ -733,6 +736,30 @@ func TestUpdateProvidersConfig_ServiceTierRoundTrip(t *testing.T) {
 	result, err = store.GetProvidersConfig(ctx)
 	require.NoError(t, err)
 	assert.Nil(t, result["vertex"].Keys[0].ServiceTier, "clearing the key service_tier must persist")
+}
+
+// TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip pins that the mode survives save,
+// reload and redaction, and that only errors_only changes the config hash.
+func TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	cfg := ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": cfg}))
+
+	result, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, schemas.RawRequestResponseModeErrorsOnly, result["openai"].RawRequestResponseMode)
+	assert.Equal(t, schemas.RawRequestResponseModeErrorsOnly, cfg.Redacted().RawRequestResponseMode)
+
+	unset, err := (&ProviderConfig{StoreRawRequestResponse: true}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	all, err := (&ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeAll}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	errorsOnly, err := cfg.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	assert.Equal(t, unset, all, "explicit all must hash like unset so existing hashes stay stable")
+	assert.NotEqual(t, unset, errorsOnly)
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
@@ -2161,6 +2188,35 @@ func TestDeleteVirtualKey(t *testing.T) {
 	assert.Error(t, err, "Should not find deleted virtual key")
 }
 
+// Warp's settings name a virtual key its model calls present for a caller with no
+// identity of their own. Like every other reference to a key, it must not outlive
+// the key: left behind, every such caller's Warp turn was refused with "Warp's
+// virtual key no longer exists" until an administrator noticed and chose another.
+// Deleting the key clears it, and leaves a setting naming a different key alone.
+func TestDeleteVirtualKey_ClearsWarpVirtualKey(t *testing.T) {
+	store := setupRDBTestStore(t)
+	require.NoError(t, store.DB().AutoMigrate(&tables.TableWarpConfig{}))
+	ctx := context.Background()
+
+	for _, id := range []string{"vk-warp", "vk-other"} {
+		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+			ID: id, Name: id, Value: *schemas.NewSecretVar(id + "-value"), IsActive: schemas.Ptr(true),
+		}))
+	}
+	require.NoError(t, store.UpsertWarpConfig(ctx, &tables.TableWarpConfig{Enabled: true, Provider: "openai", Model: "gpt-4o", VirtualKeyID: "vk-warp"}))
+
+	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-other"))
+	config, err := store.GetWarpConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "vk-warp", config.VirtualKeyID, "deleting another key leaves Warp's alone")
+
+	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-warp"))
+	config, err = store.GetWarpConfig(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, config.VirtualKeyID, "Warp must not keep naming a deleted key")
+	assert.Equal(t, "gpt-4o", config.Model, "only the reference is cleared")
+}
+
 func TestDeleteVirtualKey_RevokesInboundVKGrants(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -2915,6 +2971,53 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unsetHash, emptyHash, "configs written before the field existed keep their hash")
 	assert.NotEqual(t, unsetHash, hostedHash)
+}
+
+// TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
+// overrides persist and are hashed only when set.
+func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	branded := unset
+	branded.MCPOAuthClientName = "Acme AI Gateway"
+	branded.MCPOAuthClientURI = "https://acme.example.com"
+	branded.MCPOAuthLogoURI = "https://acme.example.com/logo.png"
+	require.NoError(t, store.UpdateClientConfig(ctx, &branded))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", result.MCPOAuthClientName)
+	assert.Equal(t, "https://acme.example.com", result.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", result.MCPOAuthLogoURI)
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	hashes := map[string]bool{unsetHash: true}
+	for _, set := range []func(*ClientConfig){
+		func(c *ClientConfig) { c.MCPOAuthClientName = "Acme AI Gateway" },
+		func(c *ClientConfig) { c.MCPOAuthClientURI = "https://acme.example.com" },
+		func(c *ClientConfig) { c.MCPOAuthLogoURI = "https://acme.example.com" },
+	} {
+		changed := unset
+		set(&changed)
+		hash, err := changed.GenerateClientConfigHash()
+		require.NoError(t, err)
+		assert.False(t, hashes[hash], "each field changes the hash on its own")
+		hashes[hash] = true
+	}
+
+	// A name that spells out the next field's prefix must not hash like a name plus that field.
+	split := unset
+	split.MCPOAuthClientName = "Acme"
+	split.MCPOAuthClientURI = "https://acme.example.com"
+	joined := unset
+	joined.MCPOAuthClientName = "AcmemcpOAuthClientURI:https://acme.example.com"
+	splitHash, err := split.GenerateClientConfigHash()
+	require.NoError(t, err)
+	joinedHash, err := joined.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, splitHash, joinedHash)
 }
 
 func TestUpdateClientConfig_MCPOpenAPIMaxSpecMBRoundTrip(t *testing.T) {
@@ -4466,6 +4569,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: cost(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    cost(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   cost(0.000055),
+		OutputCostPerAvatarSecond:             cost(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:       cost(0.60 / 60),
 	}}
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 	pricing[0].InputCostPerTokenVoiceLive = cost(0.00000066)
@@ -4477,6 +4582,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	pricing[0].OutputCostPerStandardSpeechAudioTokenVoiceLive = cost(0.000026)
 	pricing[0].InputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.000039)
 	pricing[0].OutputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.00005)
+	pricing[0].OutputCostPerAvatarSecond = cost(0.70 / 60)
+	pricing[0].OutputCostPerCustomAvatarSecond = cost(0.80 / 60)
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 
 	got, err := s.GetModelPrices(ctx)
@@ -4501,6 +4608,10 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	assert.InDelta(t, 0.000026, *row.OutputCostPerStandardSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.000039, *row.InputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.00005, *row.OutputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
+	require.NotNil(t, row.OutputCostPerAvatarSecond)
+	require.NotNil(t, row.OutputCostPerCustomAvatarSecond)
+	assert.InDelta(t, 0.70/60, *row.OutputCostPerAvatarSecond, 1e-12)
+	assert.InDelta(t, 0.80/60, *row.OutputCostPerCustomAvatarSecond, 1e-12)
 }
 
 func TestUpsertModelPricesBatch_DecisionRateColumns_SurviveResync(t *testing.T) {
@@ -6410,6 +6521,7 @@ func trySetupPostgresVKMetadataStore(t *testing.T) *RDBConfigStore {
 		&tables.TableAgentRegistration{},
 		&tables.TableVirtualKeyAgentGrant{},
 		&tables.TableRelay{},
+		&tables.TableRelayRoute{},
 		&tables.TableVirtualKeyRelayGrant{},
 	)
 	if s == nil {
@@ -6753,7 +6865,9 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, search.Annotations, got.Tools["search"].Annotations)
-	assert.Equal(t, search.MCP, got.Tools["search"].MCP)
+	expectedMetadata := *search.MCP
+	expectedMetadata.HasParamHeaders = schemas.Ptr(false)
+	assert.Equal(t, &expectedMetadata, got.Tools["search"].MCP)
 	require.Len(t, got.Resources, 1)
 	assert.Equal(t, "file:///handbook.md", got.Resources[0].URI)
 	require.Len(t, got.ResourceTemplates, 1)
@@ -7403,6 +7517,39 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 	assert.Equal(t, schemas.Ptr(false), stored(), "an update can turn the flag off")
 }
 
+// TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
+// lowercased on create and update, and a row stored with mixed case reads back
+// lowercase, so a submitted credential always matches the key it was asked for.
+func TestMCPClientConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                "case-client",
+		Name:              "case_client",
+		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:          schemas.MCPAuthTypePerUserHeaders,
+		PerUserHeaderKeys: []string{"Authorization", " X-Api-Key "},
+	}))
+	storedColumn := func() string {
+		var raw string
+		require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Select("per_user_header_keys_json").Scan(&raw).Error)
+		return raw
+	}
+	assert.JSONEq(t, `["authorization","x-api-key"]`, storedColumn(), "create")
+
+	row, err := store.GetMCPClientByID(ctx, "case-client")
+	require.NoError(t, err)
+	row.PerUserHeaderKeys = []string{"Authorization"}
+	require.NoError(t, store.UpdateMCPClientConfig(ctx, "case-client", row))
+	assert.JSONEq(t, `["authorization"]`, storedColumn(), "update")
+
+	require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Update("per_user_header_keys_json", `["Authorization"]`).Error)
+	config, err := store.GetMCPClientConfigByID(ctx, "case-client")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"authorization"}, config.PerUserHeaderKeys, "a row stored with mixed case")
+}
+
 // TestUpdateMCPClientConfigHash pins that the hash upgrade writes config_hash alone, and only from the
 // expected old value, so a concurrent edit or an earlier upgrade by another node is never overwritten.
 func TestUpdateMCPClientConfigHash(t *testing.T) {
@@ -7478,6 +7625,35 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 	row.ServerTypeOnSlug = schemas.MCPServerTypeOnSlugInherit
 	require.NoError(t, store.UpdateMCPClientConfig(ctx, "scm-client", row))
 	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, stored(), "an update can clear the override back to inherit")
+}
+
+// TestMCPClientDescriptionRoundTrip pins that the description is stored and read back by id and by the
+// boot-time GetMCPConfig load. Changing and clearing it through an update is pinned by the handler test.
+func TestMCPClientDescriptionRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "desc-client",
+		Name:             "desc_client",
+		Description:      "Dashboards, alerts, Prometheus and Loki queries",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:         schemas.MCPAuthTypeHeaders,
+	}))
+	byID, err := store.GetMCPClientConfigByID(ctx, "desc-client")
+	require.NoError(t, err)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", byID.Description, "the client config read by id carries the description")
+
+	mcpConfig, err := store.GetMCPConfig(ctx)
+	require.NoError(t, err)
+	var loaded *schemas.MCPClientConfig
+	for _, config := range mcpConfig.ClientConfigs {
+		if config.ID == "desc-client" {
+			loaded = config
+		}
+	}
+	require.NotNil(t, loaded)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", loaded.Description, "the loaded client config carries the description")
 }
 
 // Saving by target updates the existing row in place: same ID and created_at,
@@ -7614,4 +7790,70 @@ func TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, moved.BusinessUnitID)
 	assert.Equal(t, other, *moved.BusinessUnitID)
+}
+func TestProviderSafeguardsClassifierRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "quick"}, Reviewer: schemas.ProviderModel{Provider: "anthropic", Model: "deep"}}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{schemas.OpenAI: {SafeguardsClassifier: pair}}))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pair, all[schemas.OpenAI].SafeguardsClassifier)
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{SafeguardsClassifier: pair}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Equal(t, pair, got.SafeguardsClassifier)
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Nil(t, got.SafeguardsClassifier)
+}
+
+func TestSafeguardsClassifierHashBoundary(t *testing.T) {
+	pair := func(reviewer string) *schemas.SafeguardsClassifier {
+		return &schemas.SafeguardsClassifier{
+			Classifier: schemas.ProviderModel{Provider: schemas.OpenAI, Model: "quick"},
+			Reviewer:   schemas.ProviderModel{Provider: schemas.OpenAI, Model: reviewer},
+		}
+	}
+	t.Run("client", func(t *testing.T) {
+		a := ClientConfig{SafeguardsClassifier: pair("reviewcompatConvertTextToChat:true")}
+		b := ClientConfig{SafeguardsClassifier: pair("review"), Compat: CompatConfig{ConvertTextToChat: true}}
+		left, err := a.GenerateClientConfigHash()
+		require.NoError(t, err)
+		right, err := b.GenerateClientConfigHash()
+		require.NoError(t, err)
+		require.NotEqual(t, left, right)
+	})
+	t.Run("provider", func(t *testing.T) {
+		a := ProviderConfig{SafeguardsClassifier: pair("reviewsendBackRawRequest")}
+		b := ProviderConfig{SafeguardsClassifier: pair("review"), SendBackRawRequest: true}
+		left, err := a.GenerateConfigHash("openai")
+		require.NoError(t, err)
+		right, err := b.GenerateConfigHash("openai")
+		require.NoError(t, err)
+		require.NotEqual(t, left, right)
+	})
+}
+
+func TestSafeguardsClassifierRollback(t *testing.T) {
+	db := setupRDBTestStore(t).db.Load()
+	models := []any{&tables.TableClientConfig{}, &tables.TableProvider{}}
+	for _, model := range models {
+		require.NoError(t, db.Migrator().DropColumn(model, "safeguards_classifier"))
+	}
+	migration := safeguardsClassifierColumnsMigration(testMigrationLogger)
+	runner := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{migration})
+	require.NoError(t, runner.Migrate())
+	for _, model := range models {
+		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+	require.NoError(t, runner.RollbackLast())
+	for _, model := range models {
+		require.False(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+	require.NoError(t, runner.Migrate())
+	for _, model := range models {
+		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
 }

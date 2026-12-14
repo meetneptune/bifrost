@@ -718,3 +718,56 @@ func TestToGeminiRequests_RootSchemaComposition(t *testing.T) {
 		requireSchema(t, chat(t, schemas.Gemini, "gemini-3.7-flash"), false)
 	})
 }
+
+func TestVertexChatRecursiveToolParameters(t *testing.T) {
+	const parameters = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		bounded  bool
+	}{{schemas.Vertex, true}, {schemas.Gemini, true}} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			var params schemas.ChatParameters
+			require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","function":{"name":"search_records","parameters":`+parameters+`}}]}`), &params))
+			req := &schemas.BifrostChatRequest{
+				Provider: tc.provider,
+				Model:    "gemini-4-carbon",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("find records")}}},
+				Params:   &params,
+			}
+			out, err := gemini.ToGeminiChatCompletionRequest(nil, req)
+			require.NoError(t, err)
+			wire := string(out.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage))
+			if !tc.bounded {
+				assert.Contains(t, wire, `"$ref"`)
+				return
+			}
+			assert.NotContains(t, wire, `"$ref"`)
+			assert.JSONEq(t, `["filter"]`, gjson.Get(wire, "required").Raw)
+			assert.Equal(t, "string", gjson.Get(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+		})
+	}
+}
+
+// BenchmarkToBifrostChatCompletionStreamWholeFunctionCall measures the common stream shape:
+// thought text, then a function call sent whole, then the finish chunk.
+func BenchmarkToBifrostChatCompletionStreamWholeFunctionCall(b *testing.B) {
+	var chunks []*gemini.GenerateContentResponse
+	for _, raw := range []string{
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"Looking up the weather.","thought":true}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","id":"c1","args":{"city":"Paris","days":3}},"thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}`,
+	} {
+		var chunk gemini.GenerateContentResponse
+		require.NoError(b, json.Unmarshal([]byte(raw), &chunk))
+		chunks = append(chunks, &chunk)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		state := gemini.NewGeminiStreamState()
+		for _, chunk := range chunks {
+			if _, bErr, _ := chunk.ToBifrostChatCompletionStream(state); bErr != nil {
+				b.Fatal(bErr)
+			}
+		}
+	}
+}

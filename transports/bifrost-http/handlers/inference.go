@@ -2350,9 +2350,7 @@ func (h *CompletionHandler) handleStreamingTranscriptionRequest(ctx *fasthttp.Re
 // in lib.ConvertToBifrostContext. Bifrost handles cleanup internally for normal completion and
 // errors, so we only cancel upstream streams when the client has disconnected.
 func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, requestType schemas.RequestType, getStream func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError), cancel context.CancelFunc) {
-	// Get the streaming channel — called BEFORE setting SSE headers so that
-	// provider errors return proper HTTP status codes + JSON content type.
-	stream, bifrostErr := getStream()
+	stream, bifrostErr, late := awaitStream(getStream, requestType, streamCommitWait)
 	if bifrostErr != nil {
 		cancel()
 		forwardProviderHeadersFromContext(ctx, bifrostCtx)
@@ -2365,14 +2363,18 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 	ctx.Response.Header.Set("Cache-Control", "no-cache")
 	ctx.Response.Header.Set("Connection", "keep-alive")
 
-	// Forward provider response headers stored in context by streaming handlers
-	if headers, ok := bifrostCtx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok {
-		lib.ForwardProviderResponseHeaders(ctx, headers)
-	}
+	// A late stream commits its headers before the provider answers, so it has no
+	// provider or routed-identity headers to forward.
+	if !late {
+		// Forward provider response headers stored in context by streaming handlers
+		if headers, ok := bifrostCtx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok {
+			lib.ForwardProviderResponseHeaders(ctx, headers)
+		}
 
-	// Routed-identity headers from the context snapshot — routing is final once
-	// the stream channel is returned, before any chunk arrives.
-	lib.ApplyBifrostStreamResponseHeaders(ctx, bifrostCtx, requestType)
+		// Routed-identity headers from the context snapshot — routing is final once
+		// the stream channel is returned, before any chunk arrives.
+		lib.ApplyBifrostStreamResponseHeaders(ctx, bifrostCtx, requestType)
+	}
 	// Read once on the handler goroutine: in headers mode every chunk drops extra_fields.
 	stripExtraFields := lib.ExtraFieldsInHeaders(ctx)
 

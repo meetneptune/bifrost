@@ -243,6 +243,9 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"IMAGE_OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"NO_IMAGE"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 		} {
 			for cut := 1; cut <= len(pieces); cut++ {
 				got := replayGeminiChatStream(t, strings.Join(pieces[:cut], "")+finish+"\n")
@@ -252,6 +255,21 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 				assert.NotEqual(t, "tool_calls", got.finish, "cut after %d lines", cut)
 			}
 		}
+	})
+
+	t.Run("a call cut by OTHER after a completed call is not reported as tool_calls", func(t *testing.T) {
+		got := replayGeminiChatStream(t, geminiStreamedArgsCompletedThenCut)
+		require.Len(t, got.calls, 2)
+		assert.Equal(t, `{"q":"tides"}`, got.calls[0].args.String())
+		assert.False(t, json.Valid([]byte(got.calls[1].args.String())), got.calls[1].args.String())
+		assert.Equal(t, "stop", got.finish)
+	})
+
+	t.Run("OTHER after only completed calls stays tool_calls", func(t *testing.T) {
+		got := replayGeminiChatStream(t, geminiStreamedArgsCompletedThenOther)
+		require.Len(t, got.calls, 1)
+		assert.Equal(t, `{"q":"tides"}`, got.calls[0].args.String())
+		assert.Equal(t, "tool_calls", got.finish)
 	})
 
 	t.Run("text after the call closes its arguments", func(t *testing.T) {
@@ -274,6 +292,16 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 const geminiStreamedArgsTextAfterCall = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true},"thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-3.7-flash"}
 data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"lighthouse \"keeper\"","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
 data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Searching now."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
+`
+
+const geminiStreamedArgsCompletedThenCut = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c0","args":{"q":"tides"}}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"lighthouse","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
+`
+
+const geminiStreamedArgsCompletedThenOther = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c0","args":{"q":"tides"}}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
 `
 
 const geminiStreamedArgsMaxTokens = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}

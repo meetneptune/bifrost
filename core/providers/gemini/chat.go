@@ -394,6 +394,7 @@ func (response *GenerateContentResponse) ToBifrostChatResponse() *schemas.Bifros
 type GeminiStreamState struct {
 	nextToolCallIndex int
 	hadToolCalls      bool // true if any tool calls were seen in this stream
+	cutStreamedCall   bool // a finish other than STOP left a streamed call's arguments partial
 	streamedCall      geminiStreamedCall
 	callIDs           map[string]struct{} // base call IDs used so far; allocated on the first call
 }
@@ -752,6 +753,8 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 		if candidate.FinishReason == FinishReasonStop {
 			state.streamedCall.end()
 			delta.ToolCalls = appendGeminiStreamedArgsDelta(delta.ToolCalls, &state.streamedCall)
+		} else {
+			state.cutStreamedCall = true
 		}
 		state.streamedCall.reset()
 	}
@@ -774,8 +777,10 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 	if isLastChunk && candidate.FinishReason != "" {
 		reason := ConvertGeminiFinishReasonToBifrost(candidate.FinishReason)
 		// Gemini uses "STOP" for both text completions and tool call responses.
-		// Override to "tool_calls" when tool calls were seen in this stream for uniformity.
-		if (len(delta.ToolCalls) > 0 || state.hadToolCalls) && reason == "stop" {
+		// Override to "tool_calls" when tool calls were seen in this stream for uniformity,
+		// but not when a finish such as OTHER cut a call's arguments short: "tool_calls"
+		// tells the client to run every call, and that one is not valid JSON.
+		if (len(delta.ToolCalls) > 0 || state.hadToolCalls) && reason == "stop" && !state.cutStreamedCall {
 			reason = "tool_calls"
 		}
 		finishReason = &reason

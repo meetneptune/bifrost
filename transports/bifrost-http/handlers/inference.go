@@ -2291,6 +2291,9 @@ func (h *CompletionHandler) handleStreamingChatCompletion(ctx *fasthttp.RequestC
 	// Use the cancellable context from ConvertToBifrostContext
 	// See router.go for detailed explanation of why we need a cancellable context
 
+	if req.Params != nil && req.Params.PromptCacheKey != nil {
+		bifrostCtx.SetValue(chatSessionKeyCtxKey{}, *req.Params.PromptCacheKey)
+	}
 	getStream := func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		return h.client.ChatCompletionStreamRequest(bifrostCtx, req)
 	}
@@ -2577,11 +2580,11 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			// A chat stream that ends on "length" with nothing visible gets a non-retryable error
 			// frame instead of an empty final chunk, so clients stop resending the same request.
 			emptyLength := emptyOutputGuard.check(chunk)
-			if emptyLength != nil && logger != nil {
-				logger.Warn("chat stream ended on finish_reason length with no visible output (provider %s); sent %s", emptyLength.ExtraFields.Provider, EmptyLengthErrorCode)
-			}
 			if emptyLength != nil {
 				chunk = &schemas.BifrostStreamChunk{BifrostError: emptyLength}
+			}
+			if requestType == schemas.ChatCompletionStreamRequest && chunk.BifrostError != nil {
+				logChatStreamStall(bifrostCtx, &emptyOutputGuard, chunk.BifrostError, stallOutcome(chunk.BifrostError))
 			}
 
 			// Convert response to JSON (transport-goroutine CPU).

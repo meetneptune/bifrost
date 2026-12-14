@@ -1,12 +1,43 @@
 package handlers
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+type warnCaptureLogger struct {
+	mockLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *warnCaptureLogger) Warn(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(format, args...))
+}
+
+func (l *warnCaptureLogger) all() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.warns, "\n")
+}
+
+func captureWarnings(t *testing.T) *warnCaptureLogger {
+	t.Helper()
+	l := &warnCaptureLogger{}
+	old := logger
+	SetLogger(l)
+	t.Cleanup(func() { SetLogger(old) })
+	return l
+}
 
 func reasoningChunk(text string) *schemas.BifrostStreamChunk {
 	chunk := contentChunk("")
@@ -26,8 +57,12 @@ func lengthFinishChunk() *schemas.BifrostStreamChunk {
 // in a row on 2026-12-14. The client must get one output_budget_exhausted error frame and no [DONE],
 // not an empty final chunk it would resend unchanged.
 func TestEmptyLengthStreamEndsWithNonRetryableError(t *testing.T) {
+	warnings := captureWarnings(t)
 	chunks := []*schemas.BifrostStreamChunk{reasoningChunk("planning the file"), lengthFinishChunk()}
 	resp, body := serveSlowStream(t, schemas.ChatCompletionStreamRequest, 0, chunks, nil)
+	if got := warnings.all(); !strings.Contains(got, "outcome="+EmptyLengthErrorCode) || strings.Contains(got, "planning the file") {
+		t.Fatalf("want one stall log line without content; got %q", got)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200", resp.StatusCode)
 	}
@@ -65,5 +100,34 @@ func BenchmarkEmptyLengthGuardCheck(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = g.check(chunk)
+	}
+}
+
+// TestStallLogLineCarriesIDsAndTokensButNoContent pins the fields of the stall log line for an idle
+// timeout: request id, model, session key and token counts, and no prompt, completion or error text.
+func TestStallLogLineCarriesIDsAndTokensButNoContent(t *testing.T) {
+	warnings := captureWarnings(t)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req_123")
+	ctx.SetValue(chatSessionKeyCtxKey{}, "ses_abc")
+	g := &emptyLengthGuard{}
+	_ = g.check(reasoningChunk("secret plan"))
+	g.model = "gemini-4-neon"
+	err := &schemas.BifrostError{
+		Error: &schemas.ErrorField{Code: schemas.Ptr("server_error"), Message: "Error reading stream: " + providerUtils.ErrStreamIdleTimeout.Error(), Error: providerUtils.ErrStreamIdleTimeout},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			Provider:    schemas.Vertex,
+			BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 201794, CompletionTokens: 1193, CompletionTokensDetails: &schemas.ChatCompletionTokensDetails{ReasoningTokens: 1130}},
+		},
+	}
+	logChatStreamStall(ctx, g, err, stallOutcome(err))
+	got := warnings.all()
+	for _, want := range []string{"outcome=stream_idle_timeout", "request_id=req_123", "provider=vertex", "model=gemini-4-neon", "prompt_cache_key=ses_abc", "prompt_tokens=201794", "completion_tokens=1193", "reasoning_tokens=1130", "visible_output=false"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log line %q lacks %q", got, want)
+		}
+	}
+	if strings.Contains(got, "secret plan") || strings.Contains(got, "Error reading stream") {
+		t.Errorf("log line %q leaks content", got)
 	}
 }

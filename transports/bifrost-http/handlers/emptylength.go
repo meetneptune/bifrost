@@ -1,6 +1,10 @@
 package handlers
 
 import (
+	"errors"
+	"strings"
+
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -12,10 +16,19 @@ const EmptyLengthErrorCode = "output_budget_exhausted"
 // EmptyLengthErrorMessage is the message of that error frame.
 const EmptyLengthErrorMessage = "The model used its whole output budget on thinking and returned nothing. Try again with less context or lower reasoning effort."
 
+// streamIdleTimeoutOutcome names an upstream stream idle timeout in the stall log line.
+const streamIdleTimeoutOutcome = "stream_idle_timeout"
+
+// chatSessionKeyCtxKey carries the request's prompt_cache_key (a short string) to the stream producer for logging.
+type chatSessionKeyCtxKey struct{}
+
 // emptyLengthGuard watches a chat completion stream for visible output (content, refusal, tool calls, audio or
-// images; reasoning does not count). The zero value is ready to use.
+// images; reasoning does not count) and keeps the model and the latest usage for the stall log line.
+// The zero value is ready to use.
 type emptyLengthGuard struct {
 	sawVisibleOutput bool
+	model            string
+	usage            *schemas.BifrostLLMUsage
 }
 
 // check returns the error to send in place of chunk when chunk ends the stream on finish_reason "length"
@@ -24,9 +37,16 @@ func (g *emptyLengthGuard) check(chunk *schemas.BifrostStreamChunk) *schemas.Bif
 	if chunk == nil || chunk.BifrostChatResponse == nil {
 		return nil
 	}
+	resp := chunk.BifrostChatResponse
+	if resp.Model != "" {
+		g.model = resp.Model
+	}
+	if resp.Usage != nil {
+		g.usage = resp.Usage
+	}
 	endsOnLength := false
-	for i := range chunk.BifrostChatResponse.Choices {
-		choice := &chunk.BifrostChatResponse.Choices[i]
+	for i := range resp.Choices {
+		choice := &resp.Choices[i]
 		if choice.ChatStreamResponseChoice != nil && hasVisibleDelta(choice.ChatStreamResponseChoice.Delta) {
 			g.sawVisibleOutput = true
 		}
@@ -47,9 +67,59 @@ func (g *emptyLengthGuard) check(chunk *schemas.BifrostStreamChunk) *schemas.Bif
 		},
 		ExtraFields: schemas.BifrostErrorExtraFields{
 			RequestType: schemas.ChatCompletionStreamRequest,
-			Provider:    chunk.BifrostChatResponse.ExtraFields.Provider,
+			Provider:    resp.ExtraFields.Provider,
 		},
 	}
+}
+
+// stallOutcome names how a chat stream ended without an answer, for the stall log line: the empty-length
+// code, an upstream idle timeout, or the error's code or type. It returns "" for a chunk that is not an error.
+func stallOutcome(err *schemas.BifrostError) string {
+	if err == nil || err.Error == nil {
+		return ""
+	}
+	if err.Error.Code != nil && *err.Error.Code == EmptyLengthErrorCode {
+		return EmptyLengthErrorCode
+	}
+	if errors.Is(err.Error.Error, providerUtils.ErrStreamIdleTimeout) || strings.Contains(err.Error.Message, providerUtils.ErrStreamIdleTimeout.Error()) {
+		return streamIdleTimeoutOutcome
+	}
+	if err.Error.Code != nil && *err.Error.Code != "" {
+		return *err.Error.Code
+	}
+	if err.Error.Type != nil && *err.Error.Type != "" {
+		return *err.Error.Type
+	}
+	return "error"
+}
+
+// logChatStreamStall logs one line for a chat stream that ended on an error frame (an empty length ending,
+// an idle timeout, any other stream error): request id, model, session key and token counts. It never logs
+// prompt, completion or error message text.
+func logChatStreamStall(bifrostCtx *schemas.BifrostContext, g *emptyLengthGuard, err *schemas.BifrostError, outcome string) {
+	if logger == nil {
+		return
+	}
+	requestID, _ := bifrostCtx.Value(schemas.BifrostContextKeyRequestID).(string)
+	sessionKey, _ := bifrostCtx.Value(chatSessionKeyCtxKey{}).(string)
+	model := g.model
+	if model == "" {
+		model = err.ExtraFields.OriginalModelRequested
+	}
+	usage := g.usage
+	if err.ExtraFields.BilledUsage != nil {
+		usage = err.ExtraFields.BilledUsage
+	}
+	var prompt, completion, reasoning int
+	if usage != nil {
+		prompt, completion = usage.PromptTokens, usage.CompletionTokens
+		reasoning = usage.ReasoningTokens
+		if usage.CompletionTokensDetails != nil && usage.CompletionTokensDetails.ReasoningTokens > 0 {
+			reasoning = usage.CompletionTokensDetails.ReasoningTokens
+		}
+	}
+	logger.Warn("chat stream ended without an answer: outcome=%s request_id=%s provider=%s model=%s prompt_cache_key=%s prompt_tokens=%d completion_tokens=%d reasoning_tokens=%d visible_output=%t",
+		outcome, requestID, err.ExtraFields.Provider, model, sessionKey, prompt, completion, reasoning, g.sawVisibleOutput)
 }
 
 func hasVisibleDelta(d *schemas.ChatStreamResponseChoiceDelta) bool {

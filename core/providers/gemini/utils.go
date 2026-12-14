@@ -566,6 +566,32 @@ func thinkingLevelFromBudget(budget int) string {
 	}
 }
 
+// GeminiHighThinkingOutputReserve is how many tokens are added to maxOutputTokens when a Gemini 4 model
+// thinks at the high level. Gemini 4 takes no thinkingBudget, and its thoughts count against
+// maxOutputTokens, so high thinking alone can use a whole 25k budget and return nothing visible.
+const GeminiHighThinkingOutputReserve = 8192
+
+// geminiFallbackMaxOutputTokens is Gemini's published output limit, used when the catalog has none.
+const geminiFallbackMaxOutputTokens = 65536
+
+// reserveOutputForHighThinking raises config.MaxOutputTokens by GeminiHighThinkingOutputReserve, within the
+// model's output limit, when a Gemini 4 model is asked to think at the high level with an explicit cap.
+// It reports whether it changed the cap. The caller pays only for tokens the model actually uses.
+func reserveOutputForHighThinking(config *GenerationConfig, provider schemas.ModelProvider, model string) bool {
+	if config == nil || config.MaxOutputTokens <= 0 || config.ThinkingConfig == nil ||
+		config.ThinkingConfig.ThinkingLevel == nil || *config.ThinkingConfig.ThinkingLevel != schemas.ReasoningEffortHigh ||
+		!isGemini4Plus(model) {
+		return false
+	}
+	limit := providerUtils.GetMaxOutputTokensOrDefault(provider, model, geminiFallbackMaxOutputTokens)
+	raised := min(int(config.MaxOutputTokens)+GeminiHighThinkingOutputReserve, limit)
+	if raised <= int(config.MaxOutputTokens) {
+		return false
+	}
+	config.MaxOutputTokens = int32(raised)
+	return true
+}
+
 // applyThinkingBudget writes an explicit thinking budget onto config. A model that
 // rejects budgets gets the nearest thinkingLevel instead: 0 lands on its floor
 // (thinking cannot be turned off there) and -1 leaves the level to the model default.
@@ -1670,6 +1696,7 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 			}
 		}
 	}
+	reserveOutputForHighThinking(&config, provider, model)
 	// Handle response_format to response_schema conversion
 	if rf, ok := schemas.ParseChatResponseFormat(params.ResponseFormat); ok {
 		switch rf.Type {

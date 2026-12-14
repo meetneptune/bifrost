@@ -365141,6 +365141,508 @@
           ]
         }
       ]
+    },
+    {
+      "name": "391. Gemini 4 high thinking reserves room for a visible answer on chat and responses (high thinking reserve)",
+      "description": "Gemini 4 takes no thinkingBudget and counts thoughts against maxOutputTokens, so a request with reasoning effort high and an explicit cap could spend the whole cap thinking and end on finish_reason length with no visible content (gemini-4-neon used all 25,000 max_completion_tokens this way). reserveOutputForHighThinking (core/providers/gemini/utils.go) now adds GeminiHighThinkingOutputReserve (8192) to maxOutputTokens when a Gemini 4 model gets thinkingLevel high and an explicit cap, within the model output limit. It runs in convertParamsToGenerationConfig (/v1/chat/completions) and convertParamsToGenerationConfigResponses (/v1/responses), for both the gemini and vertex providers. Each case sends a cap of 256 with effort high to gemini-4-argon and pins the outbound generationConfig from extra_fields.raw_request (maxOutputTokens 8448, thinkingLevel high, red before the fix where it was 256), plus a visible answer. The streaming case also asserts no output_budget_exhausted error frame.",
+      "item": [
+        {
+          "name": "vertex/gemini-4-argon /v1/chat/completions reasoning_effort high with max_completion_tokens 256 answers visibly (high thinking reserve)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex high thinking reserve chat: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) {}",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var gc = (rr && rr.generationConfig) || {};",
+                  "var gcs = JSON.stringify(gc);",
+                  "pm.test('vertex high thinking reserve chat: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - send_back_raw_request not honored: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat: reasoning effort high reached Gemini as thinkingLevel high', function () {",
+                  "  pm.expect((gc.thinkingConfig || {}).thinkingLevel, 'generationConfig: ' + gcs).to.eql('high');",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat: maxOutputTokens is the client cap 256 plus the 8192 high thinking reserve', function () {",
+                  "  // Before the fix Bifrost sent maxOutputTokens 256: Gemini 4 counts thoughts against it and takes no",
+                  "  // thinkingBudget, so high thinking could use the whole cap and end on length with no visible answer.",
+                  "  pm.expect(gc.maxOutputTokens, 'generationConfig: ' + gcs).to.eql(8448);",
+                  "});",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var msg = choice.message || {};",
+                  "pm.test('vertex high thinking reserve chat: visible answer, not an empty length stop', function () {",
+                  "  pm.expect(choice.finish_reason, 'finish_reason: ' + pm.response.text()).to.eql('stop');",
+                  "  pm.expect((msg.content || '').toString().trim().length, 'empty content: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-4-argon\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 multiplied by 23? Think it through, then reply with only the number.\"}],\"reasoning_effort\":\"high\",\"max_completion_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/chat/completions stream reasoning_effort high with max_completion_tokens 256 streams a visible answer, no output_budget_exhausted frame (high thinking reserve)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('vertex high thinking reserve chat stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 1500)).to.eql(200);",
+                  "});",
+                  "var content = '', finish = null, errorFrame = null, doneCount = 0, rr = null;",
+                  "txt.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload) { return; }",
+                  "  if (payload === '[DONE]') { doneCount++; return; }",
+                  "  var chunk; try { chunk = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (chunk.error && !errorFrame) { errorFrame = chunk.error; }",
+                  "  if (chunk.extra_fields && chunk.extra_fields.raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (c) {",
+                  "    if (c.delta && typeof c.delta.content === 'string') { content += c.delta.content; }",
+                  "    if (c.finish_reason) { finish = c.finish_reason; }",
+                  "  });",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var gc = (rr && rr.generationConfig) || {};",
+                  "var gcs = JSON.stringify(gc);",
+                  "pm.test('vertex high thinking reserve chat stream: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - send_back_raw_request not honored: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat stream: reasoning effort high reached Gemini as thinkingLevel high', function () {",
+                  "  pm.expect((gc.thinkingConfig || {}).thinkingLevel, 'generationConfig: ' + gcs).to.eql('high');",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat stream: maxOutputTokens is the client cap 256 plus the 8192 high thinking reserve', function () {",
+                  "  // Before the fix Bifrost sent maxOutputTokens 256: Gemini 4 counts thoughts against it and takes no",
+                  "  // thinkingBudget, so high thinking could use the whole cap and end on length with no visible answer.",
+                  "  pm.expect(gc.maxOutputTokens, 'generationConfig: ' + gcs).to.eql(8448);",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat stream: no error frame (output_budget_exhausted means thinking used the whole cap)', function () {",
+                  "  pm.expect(errorFrame, 'error frame: ' + JSON.stringify(errorFrame) + ' in ' + txt.slice(0, 1500)).to.eql(null);",
+                  "});",
+                  "pm.test('vertex high thinking reserve chat stream: visible content streamed and the stream ends on stop with [DONE]', function () {",
+                  "  pm.expect(content.trim().length, 'no visible content in any delta: ' + txt.slice(0, 1500)).to.be.above(0);",
+                  "  pm.expect(finish, 'finish_reason: ' + txt.slice(0, 1500)).to.eql('stop');",
+                  "  pm.expect(doneCount, '[DONE] frames: ' + txt.slice(-600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-4-argon\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 multiplied by 23? Think it through, then reply with only the number.\"}],\"reasoning_effort\":\"high\",\"max_completion_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses reasoning.effort high with max_output_tokens 256 answers visibly (high thinking reserve)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex high thinking reserve responses: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) {}",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var gc = (rr && rr.generationConfig) || {};",
+                  "var gcs = JSON.stringify(gc);",
+                  "pm.test('vertex high thinking reserve responses: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - send_back_raw_request not honored: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('vertex high thinking reserve responses: reasoning effort high reached Gemini as thinkingLevel high', function () {",
+                  "  pm.expect((gc.thinkingConfig || {}).thinkingLevel, 'generationConfig: ' + gcs).to.eql('high');",
+                  "});",
+                  "pm.test('vertex high thinking reserve responses: maxOutputTokens is the client cap 256 plus the 8192 high thinking reserve', function () {",
+                  "  // Before the fix Bifrost sent maxOutputTokens 256: Gemini 4 counts thoughts against it and takes no",
+                  "  // thinkingBudget, so high thinking could use the whole cap and end on length with no visible answer.",
+                  "  pm.expect(gc.maxOutputTokens, 'generationConfig: ' + gcs).to.eql(8448);",
+                  "});",
+                  "pm.test('vertex high thinking reserve responses: completed with visible output text, not incomplete on max_output_tokens', function () {",
+                  "  pm.expect(body.status, 'status: ' + pm.response.text()).to.eql('completed');",
+                  "  var msgs = (body.output || []).filter(function (o) { return o.type === 'message'; });",
+                  "  pm.expect(msgs.length, 'no message item in output: ' + pm.response.text()).to.be.above(0);",
+                  "  var text = msgs.map(function (m) { return (m.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('');",
+                  "  pm.expect(text.trim().length, 'empty output text: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-4-argon\",\"input\":\"What is 17 multiplied by 23? Think it through, then reply with only the number.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-4-argon /v1/chat/completions reasoning_effort high with max_completion_tokens 256 answers visibly (high thinking reserve)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini high thinking reserve chat: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) {}",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var gc = (rr && rr.generationConfig) || {};",
+                  "var gcs = JSON.stringify(gc);",
+                  "pm.test('gemini high thinking reserve chat: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - send_back_raw_request not honored: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('gemini high thinking reserve chat: reasoning effort high reached Gemini as thinkingLevel high', function () {",
+                  "  pm.expect((gc.thinkingConfig || {}).thinkingLevel, 'generationConfig: ' + gcs).to.eql('high');",
+                  "});",
+                  "pm.test('gemini high thinking reserve chat: maxOutputTokens is the client cap 256 plus the 8192 high thinking reserve', function () {",
+                  "  // Before the fix Bifrost sent maxOutputTokens 256: Gemini 4 counts thoughts against it and takes no",
+                  "  // thinkingBudget, so high thinking could use the whole cap and end on length with no visible answer.",
+                  "  pm.expect(gc.maxOutputTokens, 'generationConfig: ' + gcs).to.eql(8448);",
+                  "});",
+                  "var choice = (body.choices || [])[0] || {};",
+                  "var msg = choice.message || {};",
+                  "pm.test('gemini high thinking reserve chat: visible answer, not an empty length stop', function () {",
+                  "  pm.expect(choice.finish_reason, 'finish_reason: ' + pm.response.text()).to.eql('stop');",
+                  "  pm.expect((msg.content || '').toString().trim().length, 'empty content: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-4-argon\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 multiplied by 23? Think it through, then reply with only the number.\"}],\"reasoning_effort\":\"high\",\"max_completion_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-4-argon /v1/responses reasoning.effort high with max_output_tokens 256 answers visibly (high thinking reserve)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini high thinking reserve responses: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) {}",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var gc = (rr && rr.generationConfig) || {};",
+                  "var gcs = JSON.stringify(gc);",
+                  "pm.test('gemini high thinking reserve responses: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - send_back_raw_request not honored: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "});",
+                  "pm.test('gemini high thinking reserve responses: reasoning effort high reached Gemini as thinkingLevel high', function () {",
+                  "  pm.expect((gc.thinkingConfig || {}).thinkingLevel, 'generationConfig: ' + gcs).to.eql('high');",
+                  "});",
+                  "pm.test('gemini high thinking reserve responses: maxOutputTokens is the client cap 256 plus the 8192 high thinking reserve', function () {",
+                  "  // Before the fix Bifrost sent maxOutputTokens 256: Gemini 4 counts thoughts against it and takes no",
+                  "  // thinkingBudget, so high thinking could use the whole cap and end on length with no visible answer.",
+                  "  pm.expect(gc.maxOutputTokens, 'generationConfig: ' + gcs).to.eql(8448);",
+                  "});",
+                  "pm.test('gemini high thinking reserve responses: completed with visible output text, not incomplete on max_output_tokens', function () {",
+                  "  pm.expect(body.status, 'status: ' + pm.response.text()).to.eql('completed');",
+                  "  var msgs = (body.output || []).filter(function (o) { return o.type === 'message'; });",
+                  "  pm.expect(msgs.length, 'no message item in output: ' + pm.response.text()).to.be.above(0);",
+                  "  var text = msgs.map(function (m) { return (m.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('');",
+                  "  pm.expect(text.trim().length, 'empty output text: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-4-argon\",\"input\":\"What is 17 multiplied by 23? Think it through, then reply with only the number.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "392. Chat streams that spend the whole output budget on reasoning end on an error frame (output budget exhausted)",
+      "description": "A /v1/chat/completions stream that ends on finish_reason length after streaming no visible output (no content, refusal, tool call, audio or images; reasoning does not count) used to finish with an empty length chunk and [DONE], which clients treated as success and resent unchanged. emptyLengthGuard (transports/bifrost-http/handlers/emptylength.go, wired in handleStreamingResponse) now replaces that final chunk with an SSE error frame {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"output_budget_exhausted\",...}} and sends no [DONE]. The first case drives gpt-5-mini with reasoning_effort high and max_completion_tokens 16, which reliably spends the cap on hidden reasoning, and pins the frame. The second case pins that a length stop with visible text keeps its finish_reason length chunk and [DONE]. Non-streaming chat and /v1/responses are not touched by this change and are not covered here.",
+      "item": [
+        {
+          "name": "openai/gpt-5-mini /v1/chat/completions stream reasoning_effort high with max_completion_tokens 16 ends on an output_budget_exhausted error frame, no [DONE] (output budget exhausted)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var frames = [], content = '', finishes = [], errorFrame = null, errorAt = -1, doneCount = 0;",
+                  "txt.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload) { return; }",
+                  "  frames.push(payload);",
+                  "  if (payload === '[DONE]') { doneCount++; return; }",
+                  "  var chunk; try { chunk = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (chunk.error && !errorFrame) { errorFrame = chunk.error; errorAt = frames.length; }",
+                  "  (chunk.choices || []).forEach(function (c) {",
+                  "    var d = c.delta || {};",
+                  "    if (typeof d.content === 'string') { content += d.content; }",
+                  "    if (d.tool_calls && d.tool_calls.length) { content += '[tool_call]'; }",
+                  "    if (c.finish_reason) { finishes.push(c.finish_reason); }",
+                  "  });",
+                  "});",
+                  "pm.test('openai output budget exhausted stream: 200 (the stream is already open when the frame is sent)', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 1500)).to.eql(200);",
+                  "});",
+                  "pm.test('openai output budget exhausted stream: trigger check, no visible content streamed (red here means gpt-5-mini answered inside 16 tokens, not a Bifrost bug)', function () {",
+                  "  pm.expect(content, 'visible content streamed: ' + txt.slice(0, 1500)).to.eql('');",
+                  "});",
+                  "pm.test('openai output budget exhausted stream: the final chunk is replaced by an output_budget_exhausted error frame', function () {",
+                  "  // Before the fix the stream ended on an empty finish_reason length chunk and [DONE], which clients retried unchanged.",
+                  "  pm.expect(errorFrame, 'no error frame: ' + txt.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(errorFrame.code, 'error: ' + JSON.stringify(errorFrame)).to.eql('output_budget_exhausted');",
+                  "  pm.expect(errorFrame.type, 'error: ' + JSON.stringify(errorFrame)).to.eql('invalid_request_error');",
+                  "  pm.expect(errorFrame.message, 'error: ' + JSON.stringify(errorFrame)).to.include('The model used its whole output budget on thinking and returned nothing');",
+                  "});",
+                  "pm.test('openai output budget exhausted stream: the error frame is the last frame, with no finish_reason length chunk and no [DONE]', function () {",
+                  "  pm.expect(errorAt, 'error frame position ' + errorAt + ' of ' + frames.length + ': ' + txt.slice(-1500)).to.eql(frames.length);",
+                  "  pm.expect(finishes.indexOf('length'), 'finish_reason length chunk still sent: ' + txt.slice(-1500)).to.eql(-1);",
+                  "  pm.expect(doneCount, '[DONE] after the error frame: ' + txt.slice(-600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5-mini\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Find the smallest prime number greater than 10000 whose decimal digits sum to 20. Reply with only the number.\"}],\"reasoning_effort\":\"high\",\"max_completion_tokens\":16}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /v1/chat/completions stream max_completion_tokens 5 with visible text keeps finish_reason length and [DONE], no output_budget_exhausted frame (output budget exhausted)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var frames = [], content = '', finishes = [], errorFrame = null, errorAt = -1, doneCount = 0;",
+                  "txt.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload) { return; }",
+                  "  frames.push(payload);",
+                  "  if (payload === '[DONE]') { doneCount++; return; }",
+                  "  var chunk; try { chunk = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (chunk.error && !errorFrame) { errorFrame = chunk.error; errorAt = frames.length; }",
+                  "  (chunk.choices || []).forEach(function (c) {",
+                  "    var d = c.delta || {};",
+                  "    if (typeof d.content === 'string') { content += d.content; }",
+                  "    if (d.tool_calls && d.tool_calls.length) { content += '[tool_call]'; }",
+                  "    if (c.finish_reason) { finishes.push(c.finish_reason); }",
+                  "  });",
+                  "});",
+                  "pm.test('openai output budget exhausted visible length stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 1500)).to.eql(200);",
+                  "});",
+                  "pm.test('openai output budget exhausted visible length stream: visible content streamed and the stream ends on length', function () {",
+                  "  pm.expect(content.length, 'no visible content: ' + txt.slice(0, 1500)).to.be.above(0);",
+                  "  pm.expect(finishes.indexOf('length'), 'finish_reasons: ' + JSON.stringify(finishes) + ' ' + txt.slice(-1500)).to.not.eql(-1);",
+                  "});",
+                  "pm.test('openai output budget exhausted visible length stream: a length stop with visible text is never turned into an error frame', function () {",
+                  "  pm.expect(errorFrame, 'error frame: ' + JSON.stringify(errorFrame)).to.eql(null);",
+                  "  pm.expect(doneCount, '[DONE] frames: ' + txt.slice(-600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Write a long paragraph about the history of the river Thames.\"}],\"max_completion_tokens\":5}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

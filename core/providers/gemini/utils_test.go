@@ -104,3 +104,47 @@ func TestRawBodyServiceTier(t *testing.T) {
 		}
 	})
 }
+
+// TestHighThinkingReservesVisibleOutput pins that a Gemini 4 model asked to think at the high level gets
+// maxOutputTokens raised by GeminiHighThinkingOutputReserve, so its thoughts cannot use the whole cap the
+// client set (gemini-4-neon spent all 25,000 tokens of max_completion_tokens thinking and returned nothing).
+// Lower levels, older models and requests with no cap keep what the client sent.
+func TestHighThinkingReservesVisibleOutput(t *testing.T) {
+	chatParams := func(effort string, maxTokens *int) *schemas.ChatParameters {
+		return &schemas.ChatParameters{MaxCompletionTokens: maxTokens, Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr(effort)}}
+	}
+	cases := []struct {
+		name   string
+		model  string
+		params *schemas.ChatParameters
+		want   int32
+	}{
+		{"gemini 4 high with 25k cap", "gemini-4-neon", chatParams("high", schemas.Ptr(25000)), 25000 + GeminiHighThinkingOutputReserve},
+		{"kept within the output limit", "gemini-4-neon", chatParams("high", schemas.Ptr(64000)), geminiFallbackMaxOutputTokens},
+		{"gemini 4 low keeps the cap", "gemini-4-neon", chatParams("low", schemas.Ptr(25000)), 25000},
+		{"gemini 3 high keeps the cap", "gemini-3-pro-preview", chatParams("high", schemas.Ptr(25000)), 25000},
+		{"no cap stays unset", "gemini-4-neon", chatParams("high", nil), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := convertParamsToGenerationConfig(tc.params, nil, schemas.Vertex, tc.model)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, config.MaxOutputTokens)
+		})
+	}
+
+	// The Responses route reaches the same Gemini egress.
+	respParams := &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(25000), Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high")}}
+	config, err := (&GeminiGenerationRequest{}).convertParamsToGenerationConfigResponses(respParams, schemas.Vertex, "gemini-4-neon")
+	require.NoError(t, err)
+	assert.Equal(t, int32(25000+GeminiHighThinkingOutputReserve), config.MaxOutputTokens)
+}
+
+// BenchmarkConvertParamsHighThinking measures chat generation-config conversion on the path the reserve runs.
+func BenchmarkConvertParamsHighThinking(b *testing.B) {
+	params := &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(25000), Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high")}}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = convertParamsToGenerationConfig(params, nil, schemas.Vertex, "gemini-4-neon")
+	}
+}

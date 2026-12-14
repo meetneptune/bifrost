@@ -4698,6 +4698,7 @@ func (r *GeminiGenerationRequest) convertParamsToGenerationConfigResponses(param
 			}
 		}
 	}
+	reserveOutputForHighThinking(&config, provider, capModel)
 	if params.Text != nil {
 		if err := convertTextConfigToGenerationConfig(params.Text, &config); err != nil {
 			return config, err

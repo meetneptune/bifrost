@@ -2515,6 +2515,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// a client keyed on the marker that the stream finished normally — the exact
 		// ambiguity that let truncated upstream streams look successful (#5546).
 		var sawErrorChunk bool
+		var emptyOutputGuard emptyLengthGuard
 
 		// Process streaming responses
 		for chunk := range stream {
@@ -2573,6 +2574,16 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 				}
 			}
 
+			// A chat stream that ends on "length" with nothing visible gets a non-retryable error
+			// frame instead of an empty final chunk, so clients stop resending the same request.
+			emptyLength := emptyOutputGuard.check(chunk)
+			if emptyLength != nil && logger != nil {
+				logger.Warn("chat stream ended on finish_reason length with no visible output (provider %s); sent %s", emptyLength.ExtraFields.Provider, EmptyLengthErrorCode)
+			}
+			if emptyLength != nil {
+				chunk = &schemas.BifrostStreamChunk{BifrostError: emptyLength}
+			}
+
 			// Convert response to JSON (transport-goroutine CPU).
 			cpuStart := time.Now()
 			chunkJSON, err := sonic.Marshal(chunk)
@@ -2616,6 +2627,12 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 				for range stream {
 				}
 				return
+			}
+			if emptyLength != nil {
+				// The error frame ends the stream for the client; let the provider goroutine finish.
+				for range stream {
+				}
+				break
 			}
 		}
 

@@ -235,6 +235,25 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 		assert.Equal(t, ConvertGeminiFinishReasonToBifrost(FinishReasonMalformedFunctionCall), got.finish)
 	})
 
+	t.Run("a call cut at any piece by an error or truncating finish never leaves valid JSON", func(t *testing.T) {
+		lines := strings.SplitAfter(strings.TrimSuffix(geminiStreamedArgsMalformed, "\n"), "\n")
+		pieces := lines[:len(lines)-1]
+		for _, finish := range []string{
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+		} {
+			for cut := 1; cut <= len(pieces); cut++ {
+				got := replayGeminiChatStream(t, strings.Join(pieces[:cut], "")+finish+"\n")
+				require.Len(t, got.calls, 1)
+				args := got.calls[0].args.String()
+				assert.False(t, json.Valid([]byte(args)), "cut after %d lines: %s", cut, args)
+				assert.NotEqual(t, "tool_calls", got.finish, "cut after %d lines", cut)
+			}
+		}
+	})
+
 	t.Run("text after the call closes its arguments", func(t *testing.T) {
 		got := replayGeminiChatStream(t, geminiStreamedArgsTextAfterCall)
 		require.Len(t, got.calls, 1)

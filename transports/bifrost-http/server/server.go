@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -289,6 +290,8 @@ type BifrostHTTPServer struct {
 
 	Server *fasthttp.Server
 	Router *router.Router
+
+	shutdownGate shutdownGate
 
 	// ShellRewriter lets a build rewrite the pre-hydration HTML shell before it
 	// is served — the enterprise build uses it to swap in a custom logo.
@@ -4133,7 +4136,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	maxRequestBodySizeMB := s.Config.ClientConfig.MaxRequestBodySizeMB
 	lib.ApplyBodyBufferPoolLimit(s.Config.ServerConfig, maxRequestBodySizeMB*1024*1024)
 	// Create fasthttp server instance
-	s.Server = newFastHTTPServer(handlers.ServerRootHandler(s.CORSMiddleware, s.Config, s.Router.Handler), maxRequestBodySizeMB, s.Config.ServerConfig.ReadBufferSize, logger.Warn)
+	s.Server = newFastHTTPServer(s.shutdownGate.wrap(handlers.ServerRootHandler(s.CORSMiddleware, s.Config, s.Router.Handler)), maxRequestBodySizeMB, s.Config.ServerConfig.ReadBufferSize, logger.Warn)
 	s.StartBifrostMCP(s.Ctx, handlers.DefaultOpenAPIURL, s.Server.Handler, s.Server.MaxRequestBodySize, s.Server.ReadBufferSize, bifrostMCPMiddlewares...)
 	startSkillsOrphanCleanupWorker(s.Ctx, s.Config, nil)
 	// Keep the live model catalog current after boot. Without this, a model an
@@ -4275,7 +4278,7 @@ func (s *BifrostHTTPServer) Start() error {
 		}
 		// Perform graceful shutdown. The cleanup budget starts after the drain, so a long
 		// stream cannot use up the time the logging plugin has to flush.
-		if err := drainHTTPServer(s.Server, shutdownStreamDrainTimeout()); err != nil {
+		if err := drainHTTPServer(s.Server, &s.shutdownGate, shutdownStreamDrainTimeout()); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
@@ -4405,11 +4408,30 @@ func shutdownStreamDrainTimeout() time.Duration {
 }
 
 // drainHTTPServer stops srv accepting connections and waits up to timeout for in-flight
-// requests, long streams included, to finish.
-func drainHTTPServer(srv *fasthttp.Server, timeout time.Duration) error {
+// requests, long streams included, to finish. fasthttp serves again on a connection that
+// outlived a timed-out shutdown, so gate then refuses every later request on it.
+func drainHTTPServer(srv *fasthttp.Server, gate *shutdownGate, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return srv.ShutdownWithContext(ctx)
+	err := srv.ShutdownWithContext(ctx)
+	gate.close()
+	return err
+}
+
+// shutdownGate refuses requests once the server has drained, so none runs during cleanup.
+type shutdownGate struct{ closed atomic.Bool }
+
+func (g *shutdownGate) close() { g.closed.Store(true) }
+
+func (g *shutdownGate) wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if g.closed.Load() {
+			ctx.Error("server is shutting down", fasthttp.StatusServiceUnavailable)
+			ctx.SetConnectionClose()
+			return
+		}
+		next(ctx)
+	}
 }
 
 // cleanupAfterServeError releases what Start had set up when Serve itself

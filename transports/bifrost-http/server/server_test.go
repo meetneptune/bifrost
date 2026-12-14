@@ -3374,6 +3374,76 @@ func TestReloadClientConfigFromConfigStore_KeepsFileOwnedAttributionHeaders(t *t
 // A stream that outlives SIGTERM must not hold up shutdown past the drain budget: the
 // cleanup after the drain flushes buffered logs, and it has to run before the pod's
 // termination grace period ends in SIGKILL.
+func TestDrainHTTPServerRefusesRequestsOnASurvivingConnection(t *testing.T) {
+	release := make(chan struct{})
+	var gate shutdownGate
+	srv := &fasthttp.Server{Handler: gate.wrap(func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) != "/stream" {
+			ctx.SetBodyString("ok")
+			return
+		}
+		ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+			_, _ = w.WriteString("data: first\n\n")
+			_ = w.Flush()
+			<-release
+		})
+	})}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	if _, err := conn.Write([]byte("GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("reading the stream headers: %v", err)
+	}
+	first := make([]byte, len("data: first"))
+	if _, err := io.ReadFull(stream.Body, first); err != nil {
+		t.Fatalf("reading the first event: %v", err)
+	}
+
+	if err := drainHTTPServer(srv, &gate, 200*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drainHTTPServer = %v, want the drain budget to run out with the stream still open", err)
+	}
+	close(release)
+	if _, err := io.Copy(io.Discard, stream.Body); err != nil {
+		t.Fatalf("finishing the stream: %v", err)
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		return
+	}
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !resp.Close {
+		t.Fatalf("a request on the connection that outlived the drain got %d (close %v), want 503 with Connection: close", resp.StatusCode, resp.Close)
+	}
+}
+
+func BenchmarkShutdownGateOpen(b *testing.B) {
+	var gate shutdownGate
+	handler := gate.wrap(func(*fasthttp.RequestCtx) {})
+	var ctx fasthttp.RequestCtx
+	b.ReportAllocs()
+	for b.Loop() {
+		handler(&ctx)
+	}
+}
+
 func TestShutdownStreamDrainTimeoutReadsEnv(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
@@ -3434,7 +3504,7 @@ func TestDrainHTTPServerBoundsLongStreams(t *testing.T) {
 	const budget = 200 * time.Millisecond
 	start := time.Now()
 	done := make(chan error, 1)
-	go func() { done <- drainHTTPServer(srv, budget) }()
+	go func() { done <- drainHTTPServer(srv, &shutdownGate{}, budget) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {

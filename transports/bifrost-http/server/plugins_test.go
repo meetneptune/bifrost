@@ -41,17 +41,18 @@ func TestLoggingPluginConfigTakesCaptureClientIPFromLogsStore(t *testing.T) {
 func TestDroppedLogRowsFollowsTheLoadedLoggingPlugin(t *testing.T) {
 	bifrostConfig := &lib.Config{}
 	source := droppedLogRows(bifrostConfig)
-	if n, ok := source(context.Background()); ok {
+	if n, _, ok := source(context.Background()); ok {
 		t.Fatalf("source = (%d, true) with no plugins, want absent", n)
 	}
 	others := []schemas.BasePlugin{removableGovernancePlugin{}}
 	bifrostConfig.BasePlugins.Store(&others)
-	if n, ok := source(context.Background()); ok {
+	if n, _, ok := source(context.Background()); ok {
 		t.Fatalf("source = (%d, true) without a logging plugin, want absent", n)
 	}
-	withLogging := []schemas.BasePlugin{removableGovernancePlugin{}, &logging.LoggerPlugin{}}
+	loggingPlugin := &logging.LoggerPlugin{}
+	withLogging := []schemas.BasePlugin{removableGovernancePlugin{}, loggingPlugin}
 	bifrostConfig.BasePlugins.Store(&withLogging)
-	if n, ok := source(context.Background()); !ok || n != 0 {
-		t.Fatalf("source = (%d, %v), want the logging plugin's total (0, true)", n, ok)
+	if n, instance, ok := source(context.Background()); !ok || n != 0 || instance != any(loggingPlugin) {
+		t.Fatalf("source = (%d, %v, %v), want the logging plugin's total and instance (0, %p, true)", n, instance, ok, loggingPlugin)
 	}
 }

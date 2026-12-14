@@ -57,7 +57,8 @@ func TestDroppedLogsCounter(t *testing.T) {
 
 	var dropped atomic.Int64
 	loaded := true
-	p.SetDroppedLogsSource(func(context.Context) (int64, bool) { return dropped.Load(), loaded })
+	instance := new(int)
+	p.SetDroppedLogsSource(func(context.Context) (int64, any, bool) { return dropped.Load(), instance, loaded })
 	if got, ok := collectDroppedLogs(t, reader); !ok || got != 0 {
 		t.Fatalf("bifrost.logs.dropped = %d (present %v), want 0", got, ok)
 	}
@@ -75,6 +76,7 @@ func TestDroppedLogsCounter(t *testing.T) {
 		t.Fatalf("bifrost.logs.dropped = %d while the logging plugin reloads, want the last total 4", got)
 	}
 	loaded = true
+	instance = new(int)
 	dropped.Store(2)
 	if got, _ := collectDroppedLogs(t, reader); got != 6 {
 		t.Fatalf("bifrost.logs.dropped = %d after a reloaded logging plugin dropped 2, want 6", got)
@@ -84,8 +86,14 @@ func TestDroppedLogsCounter(t *testing.T) {
 		t.Fatalf("bifrost.logs.dropped = %d, want 7", got)
 	}
 
+	instance = new(int)
+	dropped.Store(5)
+	if got, _ := collectDroppedLogs(t, reader); got != 12 {
+		t.Fatalf("bifrost.logs.dropped = %d after a reloaded logging plugin first reported more than the old total, want 12", got)
+	}
+
 	p.SetDroppedLogsSource(nil)
-	if got, _ := collectDroppedLogs(t, reader); got != 7 {
-		t.Fatalf("bifrost.logs.dropped = %d with the source removed, want the last total 7", got)
+	if got, _ := collectDroppedLogs(t, reader); got != 12 {
+		t.Fatalf("bifrost.logs.dropped = %d with the source removed, want the last total 12", got)
 	}
 }

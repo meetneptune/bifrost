@@ -538,10 +538,10 @@ func (p *OtelPlugin) SetDroppedLogsSource(source DroppedLogsSource) {
 }
 
 // droppedLogsTotal reads the source SetDroppedLogsSource set, if any.
-func (p *OtelPlugin) droppedLogsTotal(ctx context.Context) (int64, bool) {
+func (p *OtelPlugin) droppedLogsTotal(ctx context.Context) (int64, any, bool) {
 	source := p.droppedLogs.Load()
 	if source == nil {
-		return 0, false
+		return 0, nil, false
 	}
 	return (*source)(ctx)
 }

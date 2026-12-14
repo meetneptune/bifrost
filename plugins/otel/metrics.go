@@ -110,26 +110,28 @@ func (c *syncInt64Counter) Add(ctx context.Context, value int64, opts ...metric.
 }
 
 // DroppedLogsSource returns the logging plugin's running total of log rows it dropped
-// instead of writing, and false when no logging plugin is loaded.
-type DroppedLogsSource func(ctx context.Context) (int64, bool)
+// instead of writing, the plugin instance that total belongs to, and false when no logging
+// plugin is loaded.
+type DroppedLogsSource func(ctx context.Context) (total int64, instance any, ok bool)
 
-// droppedLogsTotal keeps bifrost.logs.dropped monotonic when its source restarts at zero,
-// as a reloaded logging plugin does, and holds the last total while there is no source.
+// droppedLogsTotal keeps bifrost.logs.dropped monotonic across logging plugin reloads, whose
+// totals start again at zero, and holds the last total while there is no source.
 type droppedLogsTotal struct {
-	mu     sync.Mutex
-	offset int64
-	last   int64
-	seen   bool
+	mu       sync.Mutex
+	offset   int64
+	last     int64
+	instance any
+	seen     bool
 }
 
-func (d *droppedLogsTotal) observe(total int64, ok bool) (int64, bool) {
+func (d *droppedLogsTotal) observe(total int64, instance any, ok bool) (int64, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ok {
-		if total < d.last {
+		if d.seen && (instance != d.instance || total < d.last) {
 			d.offset += d.last
 		}
-		d.last, d.seen = total, true
+		d.last, d.instance, d.seen = total, instance, true
 	}
 	return d.offset + d.last, d.seen
 }

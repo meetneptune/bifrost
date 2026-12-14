@@ -83,12 +83,12 @@ func mergeCustomLabels(clientLabels, pluginLabels []string) []string {
 // droppedLogRows reads the dropped-row total of whichever logging plugin is loaded when
 // metrics are collected, so it follows a logging plugin swapped in by a config reload.
 func droppedLogRows(bifrostConfig *lib.Config) otel.DroppedLogsSource {
-	return func(ctx context.Context) (int64, bool) {
+	return func(ctx context.Context) (int64, any, bool) {
 		loggerPlugin, err := lib.FindPluginAs[*logging.LoggerPlugin](bifrostConfig, logging.PluginName)
 		if err != nil || loggerPlugin == nil {
-			return 0, false
+			return 0, nil, false
 		}
-		return loggerPlugin.GetPluginLogManager().GetDroppedRequests(ctx), true
+		return loggerPlugin.GetPluginLogManager().GetDroppedRequests(ctx), loggerPlugin, true
 	}
 }
 

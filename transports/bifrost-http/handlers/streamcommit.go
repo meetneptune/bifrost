@@ -8,11 +8,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-// streamCommitWait is how long a streaming handler waits for the upstream's first chunk
-// before it commits the SSE response. A proxy in front of Bifrost can close a response that
-// sends no bytes for a fixed time (Cloudflare: 100-125 s), and a model with a large prompt
-// can take longer than that to produce its first token. After this wait the client gets
-// heartbeats while the upstream works, and an upstream error arrives as an SSE error event.
+// streamCommitWait bounds how long a streaming handler waits for the stream before it commits the SSE response.
 var streamCommitWait = 10 * time.Second
 
 type streamResult struct {
@@ -20,11 +16,8 @@ type streamResult struct {
 	err    *schemas.BifrostError
 }
 
-// awaitStream calls getStream and waits up to wait for it to return. When it returns in
-// time, awaitStream returns its result and late is false. Otherwise awaitStream returns a
-// relay channel at once and late is true: the relay carries the stream's chunks when
-// getStream returns, or one error chunk when getStream fails.
-func awaitStream(getStream func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError), wait time.Duration) (stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError, late bool) {
+// awaitStream returns getStream's result when it comes within wait; otherwise it returns late with a relay of the stream, or of one error chunk.
+func awaitStream(getStream func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError), requestType schemas.RequestType, wait time.Duration) (stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError, late bool) {
 	done := make(chan streamResult, 1)
 	go func() {
 		defer func() {
@@ -52,7 +45,11 @@ func awaitStream(getStream func() (chan *schemas.BifrostStreamChunk, *schemas.Bi
 		defer close(relay)
 		r := <-done
 		if r.err != nil {
-			relay <- &schemas.BifrostStreamChunk{BifrostError: lib.SanitizeBifrostErrorForClient(r.err)}
+			streamErr := lib.SanitizeBifrostErrorForClient(r.err)
+			if streamErr.ExtraFields.RequestType == "" {
+				streamErr.ExtraFields.RequestType = requestType
+			}
+			relay <- &schemas.BifrostStreamChunk{BifrostError: streamErr}
 			return
 		}
 		if r.stream == nil {

@@ -15,7 +15,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-func serveSlowStream(t *testing.T, delay time.Duration, chunks []*schemas.BifrostStreamChunk, streamErr *schemas.BifrostError) (*http.Response, string) {
+func serveSlowStream(t *testing.T, requestType schemas.RequestType, delay time.Duration, chunks []*schemas.BifrostStreamChunk, streamErr *schemas.BifrostError) (*http.Response, string) {
 	t.Helper()
 	old := streamCommitWait
 	streamCommitWait = 50 * time.Millisecond
@@ -37,7 +37,7 @@ func serveSlowStream(t *testing.T, delay time.Duration, chunks []*schemas.Bifros
 			close(stream)
 			return stream, nil
 		}
-		h.handleStreamingResponse(reqCtx, bifrostCtx, schemas.ChatCompletionStreamRequest, getStream, cancel)
+		h.handleStreamingResponse(reqCtx, bifrostCtx, requestType, getStream, cancel)
 	}
 
 	serverConn, clientConn := net.Pipe()
@@ -61,7 +61,7 @@ func serveSlowStream(t *testing.T, delay time.Duration, chunks []*schemas.Bifros
 }
 
 func TestSlowStreamSendsHeartbeatsBeforeFirstChunk(t *testing.T) {
-	resp, body := serveSlowStream(t, 1500*time.Millisecond, []*schemas.BifrostStreamChunk{contentChunk("hello")}, nil)
+	resp, body := serveSlowStream(t, schemas.ChatCompletionStreamRequest, 1500*time.Millisecond, []*schemas.BifrostStreamChunk{contentChunk("hello")}, nil)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("status %d, content type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
@@ -74,7 +74,7 @@ func TestSlowStreamSendsHeartbeatsBeforeFirstChunk(t *testing.T) {
 
 func TestSlowStreamErrorArrivesAsErrorEvent(t *testing.T) {
 	streamErr := &schemas.BifrostError{StatusCode: schemas.Ptr(429), Error: &schemas.ErrorField{Message: "quota exhausted"}}
-	resp, body := serveSlowStream(t, 200*time.Millisecond, nil, streamErr)
+	resp, body := serveSlowStream(t, schemas.ChatCompletionStreamRequest, 200*time.Millisecond, nil, streamErr)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200 because the stream committed before the error", resp.StatusCode)
 	}
@@ -85,8 +85,16 @@ func TestSlowStreamErrorArrivesAsErrorEvent(t *testing.T) {
 
 func TestFastStreamErrorKeepsHTTPStatus(t *testing.T) {
 	streamErr := &schemas.BifrostError{StatusCode: schemas.Ptr(429), Error: &schemas.ErrorField{Message: "quota exhausted"}}
-	resp, body := serveSlowStream(t, 0, nil, streamErr)
+	resp, body := serveSlowStream(t, schemas.ChatCompletionStreamRequest, 0, nil, streamErr)
 	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "quota exhausted") {
 		t.Fatalf("status %d body %q, want 429 with the error", resp.StatusCode, body)
+	}
+}
+
+func TestSlowResponsesStreamErrorIsNamedErrorEvent(t *testing.T) {
+	streamErr := &schemas.BifrostError{StatusCode: schemas.Ptr(500), Error: &schemas.ErrorField{Message: "upstream failed"}}
+	_, body := serveSlowStream(t, schemas.ResponsesStreamRequest, 200*time.Millisecond, nil, streamErr)
+	if !strings.Contains(body, "event: error\n") {
+		t.Fatalf("want an event: error frame on the Responses stream; got %q", body)
 	}
 }

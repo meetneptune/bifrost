@@ -2350,10 +2350,7 @@ func (h *CompletionHandler) handleStreamingTranscriptionRequest(ctx *fasthttp.Re
 // in lib.ConvertToBifrostContext. Bifrost handles cleanup internally for normal completion and
 // errors, so we only cancel upstream streams when the client has disconnected.
 func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, requestType schemas.RequestType, getStream func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError), cancel context.CancelFunc) {
-	// Get the streaming channel — called BEFORE setting SSE headers so that
-	// provider errors return proper HTTP status codes + JSON content type,
-	// unless the upstream is slower than streamCommitWait (see awaitStream).
-	stream, bifrostErr, late := awaitStream(getStream, streamCommitWait)
+	stream, bifrostErr, late := awaitStream(getStream, requestType, streamCommitWait)
 	if bifrostErr != nil {
 		cancel()
 		forwardProviderHeadersFromContext(ctx, bifrostCtx)

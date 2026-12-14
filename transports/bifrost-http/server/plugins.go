@@ -80,6 +80,18 @@ func mergeCustomLabels(clientLabels, pluginLabels []string) []string {
 	return out
 }
 
+// droppedLogRows reads the dropped-row total of whichever logging plugin is loaded when
+// metrics are collected, so it follows a logging plugin swapped in by a config reload.
+func droppedLogRows(bifrostConfig *lib.Config) otel.DroppedLogsSource {
+	return func(ctx context.Context) (int64, any, bool) {
+		loggerPlugin, err := lib.FindPluginAs[*logging.LoggerPlugin](bifrostConfig, logging.PluginName)
+		if err != nil || loggerPlugin == nil {
+			return 0, nil, false
+		}
+		return loggerPlugin.GetPluginLogManager().GetDroppedRequests(ctx), loggerPlugin, true
+	}
+}
+
 // loggingPluginConfig decodes the logging plugin config and sets the fields that come from logs_store. A reload decodes
 // the stored plugin config, which does not carry them, so they are set on every load rather than only at startup.
 func loggingPluginConfig(pluginConfig any, bifrostConfig *lib.Config) (*logging.Config, error) {
@@ -191,7 +203,12 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal otel plugin config: %w", err)
 		}
-		return otel.Init(ctx, otelConfig, logger, bifrostConfig.ModelCatalog, handlers.GetVersion())
+		otelPlugin, err := otel.Init(ctx, otelConfig, logger, bifrostConfig.ModelCatalog, handlers.GetVersion())
+		if err != nil {
+			return nil, err
+		}
+		otelPlugin.SetDroppedLogsSource(droppedLogRows(bifrostConfig))
+		return otelPlugin, nil
 
 	case compat.PluginName:
 		compatConfig, err := MarshalPluginConfig[compat.Config](pluginConfig)

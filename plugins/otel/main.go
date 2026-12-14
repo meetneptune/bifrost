@@ -522,6 +522,28 @@ type OtelPlugin struct {
 	exportOverheadSpans bool
 
 	customLabelKeys []string // union of every target's custom labels, bridged onto the trace in PostLLMHook
+
+	droppedLogs atomic.Pointer[DroppedLogsSource] // read by bifrost.logs.dropped at each metrics collection
+}
+
+// SetDroppedLogsSource sets where the bifrost.logs.dropped counter reads the logging
+// plugin's running total of dropped log rows. Every metrics exporter reads it at collection
+// time, so it may be set after Init.
+func (p *OtelPlugin) SetDroppedLogsSource(source DroppedLogsSource) {
+	if source == nil {
+		p.droppedLogs.Store(nil)
+		return
+	}
+	p.droppedLogs.Store(&source)
+}
+
+// droppedLogsTotal reads the source SetDroppedLogsSource set, if any.
+func (p *OtelPlugin) droppedLogsTotal(ctx context.Context) (int64, any, bool) {
+	source := p.droppedLogs.Load()
+	if source == nil {
+		return 0, nil, false
+	}
+	return (*source)(ctx)
 }
 
 // Init function for the OTEL plugin
@@ -724,6 +746,9 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 				target.client.Close()
 			}
 			return nil, fmt.Errorf("profile %d: failed to initialize metrics exporter: %w", index, err)
+		}
+		if err := target.metricsExporter.observeDroppedLogs(p.droppedLogsTotal); err != nil {
+			logger.Warn("profile %d: failed to register bifrost.logs.dropped: %v", index, err)
 		}
 		logger.Info("OTEL metrics push enabled for profile %d, pushing to %s every %d seconds", index, profile.MetricsEndpoint.GetValue(), pushInterval)
 	}

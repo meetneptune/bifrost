@@ -4460,6 +4460,83 @@ func TestFasthttpRoundTripper_ContextEndsWhileDialing(t *testing.T) {
 	}
 }
 
+// deferredAttrTracer parks one deferred span per trace ID and records the attributes set on it.
+type deferredAttrTracer struct {
+	schemas.NoOpTracer
+	parked map[string]string
+	attrs  map[string]map[string]any
+}
+
+type deferredAttrHandle struct{ spanID string }
+
+func (t *deferredAttrTracer) GetDeferredSpanHandle(traceID string) schemas.SpanHandle {
+	if id, ok := t.parked[traceID]; ok {
+		return &deferredAttrHandle{spanID: id}
+	}
+	return nil
+}
+
+func (t *deferredAttrTracer) SetAttribute(handle schemas.SpanHandle, key string, value any) {
+	h, ok := handle.(*deferredAttrHandle)
+	if !ok {
+		return
+	}
+	if t.attrs[h.spanID] == nil {
+		t.attrs[h.spanID] = map[string]any{}
+	}
+	t.attrs[h.spanID][key] = value
+}
+
+func TestSetStreamSpanAttribute(t *testing.T) {
+	const key = schemas.AttrGeminiStreamFunctionCallArguments
+	newTracer := func() *deferredAttrTracer {
+		return &deferredAttrTracer{parked: map[string]string{"trace-1": "llm-span"}, attrs: map[string]map[string]any{}}
+	}
+	t.Run("sets the attribute on the trace's deferred span", func(t *testing.T) {
+		tracer := newTracer()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+		SetStreamSpanAttribute(ctx, key, "applied")
+		if got := tracer.attrs["llm-span"][key]; got != "applied" || len(tracer.attrs) != 1 {
+			t.Errorf("attributes = %v, want %s=applied on the deferred span only", tracer.attrs, key)
+		}
+	})
+	t.Run("does nothing without a deferred span for the trace", func(t *testing.T) {
+		tracer := newTracer()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-2")
+		SetStreamSpanAttribute(ctx, key, "applied")
+		if len(tracer.attrs) != 0 {
+			t.Errorf("attributes = %v, want none", tracer.attrs)
+		}
+	})
+	t.Run("does nothing without a trace ID", func(t *testing.T) {
+		tracer := newTracer()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		SetStreamSpanAttribute(ctx, key, "applied")
+		if len(tracer.attrs) != 0 {
+			t.Errorf("attributes = %v, want none", tracer.attrs)
+		}
+	})
+	t.Run("does nothing without a tracer", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+		SetStreamSpanAttribute(ctx, key, "applied")
+		SetStreamSpanAttribute(context.Background(), key, "applied")
+	})
+}
+
+func BenchmarkSetStreamSpanAttribute(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
+	}
+}
+
 // A provider-injected tool loop chains several upstream streams into one client stream.
 // While another turn will follow, an upstream stream's final chunk is not the end of the
 // request, so the request's single LLM span must stay open for the turns still to come.

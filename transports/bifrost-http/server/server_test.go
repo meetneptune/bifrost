@@ -3370,3 +3370,80 @@ func TestReloadClientConfigFromConfigStore_KeepsFileOwnedAttributionHeaders(t *t
 	assert.Equal(t, 7, cfg.ClientConfig.LogRetentionDays, "the stored settings are applied")
 	assert.Same(t, attribution, cfg.ClientConfig.AttributionHeaders, "attribution is not stored, so a reload must not clear it")
 }
+
+// A stream that outlives SIGTERM must not hold up shutdown past the drain budget: the
+// cleanup after the drain flushes buffered logs, and it has to run before the pod's
+// termination grace period ends in SIGKILL.
+func TestShutdownStreamDrainTimeoutReadsEnv(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", defaultShutdownStreamDrainTimeout},
+		{"240s", 240 * time.Second},
+		{" 4m ", 4 * time.Minute},
+		{"240", defaultShutdownStreamDrainTimeout},
+		{"0s", defaultShutdownStreamDrainTimeout},
+		{"-5s", defaultShutdownStreamDrainTimeout},
+	} {
+		t.Setenv("BIFROST_SHUTDOWN_DRAIN_TIMEOUT", tc.env)
+		if got := shutdownStreamDrainTimeout(); got != tc.want {
+			t.Errorf("BIFROST_SHUTDOWN_DRAIN_TIMEOUT=%q: got %s, want %s", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestDrainHTTPServerBoundsLongStreams(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+			_, _ = w.WriteString("data: first\n\n")
+			_ = w.Flush()
+			<-release
+		})
+	}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading the stream: %v", err)
+		}
+		if strings.Contains(line, "data: first") {
+			break
+		}
+	}
+
+	const budget = 200 * time.Millisecond
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- drainHTTPServer(srv, budget) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("drainHTTPServer = %v, want the drain budget to run out with the stream still open", err)
+		}
+		if elapsed := time.Since(start); elapsed > budget+time.Second {
+			t.Fatalf("drainHTTPServer took %s, want about %s", elapsed, budget)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainHTTPServer is still waiting on the open stream after 5s; shutdown would never reach the log flush")
+	}
+}

@@ -1171,7 +1171,8 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 						}
 					}
 					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
-					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+					outcome := gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+					providerUtils.SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, outcome)
 				}
 				return reqBody, nil
 			},
@@ -1744,7 +1745,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 						}
 					}
 					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
-					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+					outcome := gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+					providerUtils.SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, outcome)
 				}
 				return reqBody, nil
 			},

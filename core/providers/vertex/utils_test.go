@@ -2219,6 +2219,44 @@ func TestPassthroughWireFormat(t *testing.T) {
 
 // Vertex streams Gemini 3 function call arguments only on streaming requests whose tools are all
 // function declarations, and the streamed pieces reach the client as argument deltas.
+// streamArgsSpanTracer stands in for the core's deferred LLM span and records the
+// stream-function-call-arguments attribute a provider sets on it.
+type streamArgsSpanTracer struct {
+	schemas.NoOpTracer
+	mu    sync.Mutex
+	value any
+	set   bool
+}
+
+func (t *streamArgsSpanTracer) GetDeferredSpanHandle(traceID string) schemas.SpanHandle {
+	if traceID != "trace-1" {
+		return nil
+	}
+	return t
+}
+
+func (t *streamArgsSpanTracer) SetAttribute(handle schemas.SpanHandle, key string, value any) {
+	if handle != schemas.SpanHandle(t) || key != schemas.AttrGeminiStreamFunctionCallArguments {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.value, t.set = value, true
+}
+
+func (t *streamArgsSpanTracer) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.value, t.set = nil, false
+}
+
+func (t *streamArgsSpanTracer) get() (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v, _ := t.value.(string)
+	return v, t.set
+}
+
 func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 	const streamedCall = "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
 		"data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"light","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
@@ -2273,8 +2311,12 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		return result, err
 	}
+	tracer := &streamArgsSpanTracer{}
 	newCtx := func() *schemas.BifrostContext {
-		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+		return ctx
 	}
 	// collect drains a stream and assembles the call's arguments from its deltas, counting them,
 	// and the reply's text.
@@ -2406,45 +2448,46 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 		call     func() (string, error)
 		wantFlag bool
 		wantArgs string
+		reason   string
 	}{
 		{"/v1/chat/completions stream", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", &schemas.ChatParameters{Tools: chatTool})))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/responses stream", func() (string, error) {
 			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(functionTool)))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/chat/completions stream, every tool eager_input_streaming false", func() (string, error) {
 			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(false))}}
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "eager_off"},
 		{"/v1/chat/completions stream, one tool eager_input_streaming false and one unset", func() (string, error) {
 			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", nil)}}
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/chat/completions stream, one tool eager_input_streaming false and one true", func() (string, error) {
 			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(true))}}
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/responses stream, eager_input_streaming false", func() (string, error) {
 			tool := functionTool
 			tool.EagerInputStreaming = new(false)
 			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(tool)))
-		}, false, `{"q":"lighthouse"}`},
-		{"/anthropic stream, eager_input_streaming false", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
-		{"/anthropic stream, eager_input_streaming unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"}}]`), true, `{"q":"lighthouse"}`},
-		{"/anthropic stream, schema-free tool with eager_input_streaming false", anthropicStream(`[{"name":"search","eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
-		{"/anthropic stream, eager_input_streaming false and a schema-free tool unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false},{"name":"lookup"}]`), true, `{"q":"lighthouse"}`},
-		{"/genai stream, client did not ask", genaiStream(""), false, `{"q":"lighthouse"}`},
-		{"/genai stream, client asked", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`), true, `{"q":"lighthouse"}`},
-		{"/genai stream, client asked in snake_case", genaiStream(`,"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}`), true, `{"q":"lighthouse"}`},
-		{"/genai stream, client said false", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":false}}`), false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "eager_off"},
+		{"/anthropic stream, eager_input_streaming false", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`, "eager_off"},
+		{"/anthropic stream, eager_input_streaming unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"}}]`), true, `{"q":"lighthouse"}`, "applied"},
+		{"/anthropic stream, schema-free tool with eager_input_streaming false", anthropicStream(`[{"name":"search","eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`, "eager_off"},
+		{"/anthropic stream, eager_input_streaming false and a schema-free tool unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false},{"name":"lookup"}]`), true, `{"q":"lighthouse"}`, "applied"},
+		{"/genai stream, client did not ask", genaiStream(""), false, `{"q":"lighthouse"}`, "genai_not_asked"},
+		{"/genai stream, client asked", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`), true, `{"q":"lighthouse"}`, "applied"},
+		{"/genai stream, client asked in snake_case", genaiStream(`,"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}`), true, `{"q":"lighthouse"}`, "applied"},
+		{"/genai stream, client said false", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":false}}`), false, `{"q":"lighthouse"}`, "genai_not_asked"},
 		{"/genai stream, client asked next to googleSearch", func() (string, error) {
 			ctx, req, err := genai(`{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]},{"googleSearch":{}}],"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}}`)
 			if err != nil {
 				return "", err
 			}
 			return bothTools(collect(provider.ResponsesStream(ctx, noHooks, nil, key, req)))
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "builtin_tool"},
 		{"/genai unary, client asked", func() (string, error) {
 			ctx, req, err := genai(genaiBody + `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}}`)
 			if err != nil {
@@ -2460,36 +2503,36 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 				}
 			}
 			return "", nil
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, ""},
 		{"/v1/responses stream next to web_search", func() (string, error) {
 			return bothTools(collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(functionTool, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch}))))
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "builtin_tool"},
 		{"/v1/chat/completions stream with tool_choice none", func() (string, error) {
 			params := &schemas.ChatParameters{Tools: chatTool, ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: new(string(schemas.ChatToolChoiceTypeNone))}}
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
-		}, false, ""},
+		}, false, "", "tool_choice_none"},
 		{"/v1/chat/completions stream on Gemini 2.5", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-2.5-flash", &schemas.ChatParameters{Tools: chatTool})))
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "model_unsupported"},
 		{"/v1/chat/completions stream on gemini-4-neon with write_file and bash tools", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-4-neon", &schemas.ChatParameters{Tools: writeFileTools})))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/chat/completions stream on vertex/gemini-4-neon", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("vertex/gemini-4-neon", &schemas.ChatParameters{Tools: writeFileTools})))
-		}, true, `{"q":"lighthouse"}`},
+		}, true, `{"q":"lighthouse"}`, "applied"},
 		{"/v1/chat/completions stream on gemini-4-neon with a dotted property name", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-4-neon", &schemas.ChatParameters{Tools: dottedKeyTools})))
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, "unsafe_property_name"},
 		{"/v1/chat/completions stream without tools", func() (string, error) {
 			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", nil)))
-		}, false, ""},
+		}, false, "", ""},
 		{"/v1/chat/completions unary", func() (string, error) {
 			resp, bifrostErr := provider.ChatCompletion(newCtx(), key, chat("gemini-3.8-flash", &schemas.ChatParameters{Tools: chatTool}))
 			if bifrostErr != nil {
 				return "", errors.New(bifrostErr.GetErrorString())
 			}
 			return resp.Choices[0].Message.ToolCalls[0].Function.Arguments, nil
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, ""},
 		{"/v1/responses unary", func() (string, error) {
 			resp, bifrostErr := provider.Responses(newCtx(), key, responses(functionTool))
 			if bifrostErr != nil {
@@ -2501,7 +2544,7 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 				}
 			}
 			return "", nil
-		}, false, `{"q":"lighthouse"}`},
+		}, false, `{"q":"lighthouse"}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
@@ -2509,6 +2552,7 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 			mu.Unlock()
 			deltas = 0
 			text.Reset()
+			tracer.reset()
 			args, err := tc.call()
 			if err != nil {
 				t.Fatalf("call failed: %v", err)
@@ -2528,6 +2572,9 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 			}
 			if tc.wantFlag && deltas < 2 {
 				t.Fatalf("argument deltas = %d, want the pieces as separate deltas", deltas)
+			}
+			if got, set := tracer.get(); tc.reason != got || set != (tc.reason != "") {
+				t.Fatalf("%s = %q (set %v), want %q", schemas.AttrGeminiStreamFunctionCallArguments, got, set, tc.reason)
 			}
 			if tc.wantArgs == "" && text.String() != "hi" {
 				t.Fatalf("text = %q, want the reply's text %q", text.String(), "hi")

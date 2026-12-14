@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -1604,6 +1605,32 @@ func TestTracer_StampsTimeToFirstTokenFromRequestReceipt(t *testing.T) {
 	if after, _ := root.GetAttribute(schemas.AttrBifrostTimeToFirstTokenMs); after != before {
 		t.Errorf("%s moved from %v to %v on a later chunk", schemas.AttrBifrostTimeToFirstTokenMs, before, after)
 	}
+}
+
+// A provider marks the stream's LLM span through the deferred span the core parks before the
+// provider call, and the mark is a plain span attribute, so connectors export it.
+func TestTracer_StreamSpanAttributeLandsOnDeferredLLMSpan(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	t.Cleanup(store.Stop)
+	tracer := NewTracer(store, nil, nil)
+	t.Cleanup(tracer.Stop)
+
+	traceID := tracer.CreateTrace("")
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+	_, rootHandle := tracer.StartSpan(ctx, "/v1/chat/completions", schemas.SpanKindHTTPRequest)
+	_, llmHandle := tracer.StartSpan(ctx, "chat gemini-4-neon", schemas.SpanKindLLMCall)
+	tracer.StoreDeferredSpan(traceID, llmHandle)
+
+	providerUtils.SetStreamSpanAttribute(ctx, schemas.AttrGeminiStreamFunctionCallArguments, "applied")
+
+	got, ok := tracer.SpanFromHandle(llmHandle).GetAttribute(schemas.AttrGeminiStreamFunctionCallArguments)
+	require.True(t, ok, "llm.call span is missing %s", schemas.AttrGeminiStreamFunctionCallArguments)
+	require.Equal(t, "applied", got)
+	_, onRoot := tracer.SpanFromHandle(rootHandle).GetAttribute(schemas.AttrGeminiStreamFunctionCallArguments)
+	require.False(t, onRoot, "the attribute belongs on the llm.call span only")
+	require.False(t, schemas.IsContentAttribute(schemas.AttrGeminiStreamFunctionCallArguments), "content-free metadata must survive content stripping")
 }
 
 // A cancelled stream's usage is estimated from the same accumulator the logging

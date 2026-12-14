@@ -243,6 +243,9 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"IMAGE_OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"NO_IMAGE"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
 		} {
 			for cut := 1; cut <= len(pieces); cut++ {
 				got := replayGeminiChatStream(t, strings.Join(pieces[:cut], "")+finish+"\n")
@@ -252,6 +255,21 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 				assert.NotEqual(t, "tool_calls", got.finish, "cut after %d lines", cut)
 			}
 		}
+	})
+
+	t.Run("a call cut by OTHER after a completed call is not reported as tool_calls", func(t *testing.T) {
+		got := replayGeminiChatStream(t, geminiStreamedArgsCompletedThenCut)
+		require.Len(t, got.calls, 2)
+		assert.Equal(t, `{"q":"tides"}`, got.calls[0].args.String())
+		assert.False(t, json.Valid([]byte(got.calls[1].args.String())), got.calls[1].args.String())
+		assert.Equal(t, "stop", got.finish)
+	})
+
+	t.Run("OTHER after only completed calls stays tool_calls", func(t *testing.T) {
+		got := replayGeminiChatStream(t, geminiStreamedArgsCompletedThenOther)
+		require.Len(t, got.calls, 1)
+		assert.Equal(t, `{"q":"tides"}`, got.calls[0].args.String())
+		assert.Equal(t, "tool_calls", got.finish)
 	})
 
 	t.Run("text after the call closes its arguments", func(t *testing.T) {
@@ -274,6 +292,16 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 const geminiStreamedArgsTextAfterCall = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true},"thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-3.7-flash"}
 data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"lighthouse \"keeper\"","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
 data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Searching now."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
+`
+
+const geminiStreamedArgsCompletedThenCut = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c0","args":{"q":"tides"}}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"lighthouse","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
+`
+
+const geminiStreamedArgsCompletedThenOther = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c0","args":{"q":"tides"}}}]}}],"modelVersion":"gemini-3.7-flash"}
+data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}
 `
 
 const geminiStreamedArgsMaxTokens = `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.7-flash"}
@@ -604,33 +632,34 @@ func TestApplyStreamFunctionCallArguments(t *testing.T) {
 		name string
 		req  *GeminiGenerationRequest
 		caps schemas.ModelCaps
-		want bool
+		want string
 	}{
-		{"function tools on Gemini 3", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params), fn("")}}}}, caps, true},
+		{"function tools on Gemini 3", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params), fn("")}}}}, caps, StreamArgsApplied},
 		{"mode ANY", &GeminiGenerationRequest{
 			Tools:      []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}},
 			ToolConfig: &ToolConfig{FunctionCallingConfig: &FunctionCallingConfig{Mode: FunctionCallingConfigModeAny, AllowedFunctionNames: []string{"f"}}},
-		}, caps, true},
-		{"next to Google Search", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}, {GoogleSearch: &GoogleSearch{}}}}, caps, false},
-		{"next to code execution", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}, CodeExecution: &ToolCodeExecution{}}}}, caps, false},
+		}, caps, StreamArgsApplied},
+		{"next to Google Search", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}, {GoogleSearch: &GoogleSearch{}}}}, caps, StreamArgsBuiltinTool},
+		{"next to code execution", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}, CodeExecution: &ToolCodeExecution{}}}}, caps, StreamArgsBuiltinTool},
 		{"mode NONE", &GeminiGenerationRequest{
 			Tools:      []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}},
 			ToolConfig: &ToolConfig{FunctionCallingConfig: &FunctionCallingConfig{Mode: FunctionCallingConfigModeNone}},
-		}, caps, false},
-		{"no tools", &GeminiGenerationRequest{}, caps, false},
-		{"a dotted property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(`{"properties":{"filter.status":{"type":"string"}},"type":"object"}`)}}}}, caps, false},
-		{"a bracketed nested property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(`{"properties":{"o":{"properties":{"w[0]":{"type":"string"}},"type":"object"}},"type":"object"}`)}}}}, caps, false},
-		{"a dotted typed property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{{Name: "f", Parameters: &Schema{Type: TypeObject, Properties: map[string]*Schema{"a.b": {Type: TypeString}}}}}}}}, caps, false},
-		{"Gemini 2.5", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}, schemas.ResolveModelCaps(schemas.Vertex, "gemini-2.5-flash"), false},
-		{"gemini-3.1-flash-lite", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), false},
+		}, caps, StreamArgsToolChoiceNone},
+		{"no tools", &GeminiGenerationRequest{}, caps, ""},
+		{"only nil declarations", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{nil}}}}, caps, StreamArgsNoFunctionDeclarations},
+		{"a dotted property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(`{"properties":{"filter.status":{"type":"string"}},"type":"object"}`)}}}}, caps, StreamArgsUnsafePropertyName},
+		{"a bracketed nested property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(`{"properties":{"o":{"properties":{"w[0]":{"type":"string"}},"type":"object"}},"type":"object"}`)}}}}, caps, StreamArgsUnsafePropertyName},
+		{"a dotted typed property name", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{{Name: "f", Parameters: &Schema{Type: TypeObject, Properties: map[string]*Schema{"a.b": {Type: TypeString}}}}}}}}, caps, StreamArgsUnsafePropertyName},
+		{"Gemini 2.5", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}, schemas.ResolveModelCaps(schemas.Vertex, "gemini-2.5-flash"), StreamArgsModelUnsupported},
+		{"gemini-3.1-flash-lite", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), StreamArgsModelUnsupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ApplyStreamFunctionCallArguments(nil, tc.req, tc.caps, false)
+			assert.Equal(t, tc.want, ApplyStreamFunctionCallArguments(nil, tc.req, tc.caps, false))
 			var got *bool
 			if tc.req.ToolConfig != nil && tc.req.ToolConfig.FunctionCallingConfig != nil {
 				got = tc.req.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments
 			}
-			if tc.want {
+			if tc.want == StreamArgsApplied {
 				require.NotNil(t, got)
 				assert.True(t, *got)
 			} else {
@@ -654,34 +683,40 @@ func TestApplyStreamFunctionCallArguments(t *testing.T) {
 		})
 		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
 		off := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
-		ApplyStreamFunctionCallArguments(nil, off, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.8-flash"), false)
+		assert.Equal(t, StreamArgsModelUnsupported, ApplyStreamFunctionCallArguments(nil, off, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.8-flash"), false))
 		assert.Nil(t, off.ToolConfig)
 		on := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
-		ApplyStreamFunctionCallArguments(nil, on, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), false)
+		assert.Equal(t, StreamArgsApplied, ApplyStreamFunctionCallArguments(nil, on, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), false))
 		require.NotNil(t, on.ToolConfig)
 		assert.True(t, *on.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments)
 	})
 	t.Run("eager_input_streaming false on every function tool turns it off", func(t *testing.T) {
 		req := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
-		ApplyStreamFunctionCallArguments(nil, req, caps, true)
+		assert.Equal(t, StreamArgsEagerOff, ApplyStreamFunctionCallArguments(nil, req, caps, true))
 		assert.Nil(t, req.ToolConfig)
 	})
 	t.Run("a /genai client's choice decides", func(t *testing.T) {
-		choose := func(toolConfig *ToolConfig, tools ...Tool) *GeminiGenerationRequest {
+		choose := func(toolConfig *ToolConfig, tools ...Tool) (*GeminiGenerationRequest, string) {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			RecordStreamFunctionCallArguments(ctx, &GeminiGenerationRequest{ToolConfig: toolConfig})
 			req := &GeminiGenerationRequest{Tools: tools}
-			ApplyStreamFunctionCallArguments(ctx, req, caps, false)
-			return req
+			return req, ApplyStreamFunctionCallArguments(ctx, req, caps, false)
 		}
 		functions := Tool{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}
 		asked := &ToolConfig{FunctionCallingConfig: &FunctionCallingConfig{StreamFunctionCallArguments: new(true)}}
-		assert.Nil(t, choose(nil, functions).ToolConfig, "a client that did not ask never gets it")
-		assert.Nil(t, choose(&ToolConfig{FunctionCallingConfig: &FunctionCallingConfig{StreamFunctionCallArguments: new(false)}}, functions).ToolConfig)
-		on := choose(asked, functions)
+		notAsked, reason := choose(nil, functions)
+		assert.Nil(t, notAsked.ToolConfig, "a client that did not ask never gets it")
+		assert.Equal(t, StreamArgsGenAINotAsked, reason)
+		saidFalse, reason := choose(&ToolConfig{FunctionCallingConfig: &FunctionCallingConfig{StreamFunctionCallArguments: new(false)}}, functions)
+		assert.Nil(t, saidFalse.ToolConfig)
+		assert.Equal(t, StreamArgsGenAINotAsked, reason)
+		on, reason := choose(asked, functions)
 		require.NotNil(t, on.ToolConfig)
 		assert.True(t, *on.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments)
-		assert.Nil(t, choose(asked, functions, Tool{GoogleSearch: &GoogleSearch{}}).ToolConfig, "Vertex would reject it next to Google Search")
+		assert.Equal(t, StreamArgsApplied, reason)
+		withSearch, reason := choose(asked, functions, Tool{GoogleSearch: &GoogleSearch{}})
+		assert.Nil(t, withSearch.ToolConfig, "Vertex would reject it next to Google Search")
+		assert.Equal(t, StreamArgsBuiltinTool, reason)
 	})
 }
 

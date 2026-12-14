@@ -109,6 +109,49 @@ func (c *syncInt64Counter) Add(ctx context.Context, value int64, opts ...metric.
 	}
 }
 
+// DroppedLogsSource returns the logging plugin's running total of log rows it dropped
+// instead of writing, and false when no logging plugin is loaded.
+type DroppedLogsSource func(ctx context.Context) (int64, bool)
+
+// droppedLogsTotal keeps bifrost.logs.dropped monotonic when its source restarts at zero,
+// as a reloaded logging plugin does, and holds the last total while there is no source.
+type droppedLogsTotal struct {
+	mu     sync.Mutex
+	offset int64
+	last   int64
+	seen   bool
+}
+
+func (d *droppedLogsTotal) observe(total int64, ok bool) (int64, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ok {
+		if total < d.last {
+			d.offset += d.last
+		}
+		d.last, d.seen = total, true
+	}
+	return d.offset + d.last, d.seen
+}
+
+// observeDroppedLogs registers bifrost.logs.dropped, an observable counter read from source
+// once per collection. Reading the logging plugin's own total, rather than adding at each
+// place it drops a row, keeps every drop counted exactly once and costs nothing per request.
+func (m *MetricsExporter) observeDroppedLogs(source DroppedLogsSource) error {
+	var total droppedLogsTotal
+	_, err := m.meter.Int64ObservableCounter("bifrost.logs.dropped",
+		metric.WithDescription("Log rows the logging plugin dropped instead of writing to the log store"),
+		metric.WithUnit("{row}"),
+		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
+			if n, ok := total.observe(source(ctx)); ok {
+				o.Observe(n)
+			}
+			return nil
+		}),
+	)
+	return err
+}
+
 // syncFloat64Counter wraps metric.Float64Counter with thread-safe lazy initialization
 type syncFloat64Counter struct {
 	counter metric.Float64Counter

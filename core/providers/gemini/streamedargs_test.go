@@ -196,6 +196,18 @@ func replayGeminiChatStream(t *testing.T, sse string) geminiChatReplay {
 	return out
 }
 
+// geminiCutFinishChunks are the error and truncating finishes that can cut a call while its
+// arguments are still streaming.
+var geminiCutFinishChunks = []string{
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"IMAGE_OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+	`data: {"candidates":[{"content":{"role":"model"},"finishReason":"NO_IMAGE"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
+}
+
 func TestGeminiStreamedArgsChat(t *testing.T) {
 	t.Run("arguments stream after thoughts and close on the end part", func(t *testing.T) {
 		got := replayGeminiChatStream(t, geminiStreamedArgsThoughtsThenCall)
@@ -238,15 +250,7 @@ func TestGeminiStreamedArgsChat(t *testing.T) {
 	t.Run("a call cut at any piece by an error or truncating finish never leaves valid JSON", func(t *testing.T) {
 		lines := strings.SplitAfter(strings.TrimSuffix(geminiStreamedArgsMalformed, "\n"), "\n")
 		pieces := lines[:len(lines)-1]
-		for _, finish := range []string{
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"IMAGE_OTHER"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-			`data: {"candidates":[{"content":{"role":"model"},"finishReason":"NO_IMAGE"}],"usageMetadata":{"promptTokenCount":5,"totalTokenCount":9},"modelVersion":"gemini-3.7-flash"}`,
-		} {
+		for _, finish := range geminiCutFinishChunks {
 			for cut := 1; cut <= len(pieces); cut++ {
 				got := replayGeminiChatStream(t, strings.Join(pieces[:cut], "")+finish+"\n")
 				require.Len(t, got.calls, 1)
@@ -448,6 +452,38 @@ func TestGeminiStreamedArgsResponses(t *testing.T) {
 		assert.Equal(t, "incomplete", *call.item.Status)
 		assert.Equal(t, wantMalformedPartialArgs, *call.item.Arguments)
 		assert.Equal(t, wantMalformedPartialArgs, call.deltas.String())
+	})
+
+	t.Run("a call cut at any piece by an error or truncating finish ends incomplete and never as tool_calls", func(t *testing.T) {
+		lines := strings.SplitAfter(strings.TrimSuffix(geminiStreamedArgsMalformed, "\n"), "\n")
+		pieces := lines[:len(lines)-1]
+		for _, finish := range geminiCutFinishChunks {
+			for cut := 1; cut <= len(pieces); cut++ {
+				events := replayGeminiResponsesStream(t, strings.Join(pieces[:cut], "")+finish+"\n", "")
+				calls, order := geminiResponsesCalls(t, events)
+				require.Len(t, order, 1, "cut after %d lines", cut)
+				call := calls[order[0]]
+				assert.Zero(t, call.doneEvents, "cut after %d lines", cut)
+				require.NotNil(t, call.item, "cut after %d lines", cut)
+				assert.Equal(t, "incomplete", *call.item.Status, "cut after %d lines", cut)
+				assert.False(t, json.Valid([]byte(*call.item.Arguments)), "cut after %d lines: %s", cut, *call.item.Arguments)
+				terminal := geminiTerminalEvent(t, events)
+				if terminal.Response.StopReason != nil {
+					assert.NotEqual(t, "tool_calls", *terminal.Response.StopReason, "cut after %d lines", cut)
+				}
+			}
+		}
+	})
+
+	t.Run("a call cut by OTHER after a completed call is not reported as tool_calls", func(t *testing.T) {
+		events := replayGeminiResponsesStream(t, geminiStreamedArgsCompletedThenCut, "")
+		calls, order := geminiResponsesCalls(t, events)
+		require.Len(t, order, 2)
+		assert.Equal(t, "completed", *calls[order[0]].item.Status)
+		assert.Equal(t, "incomplete", *calls[order[1]].item.Status)
+		terminal := geminiTerminalEvent(t, events)
+		require.NotNil(t, terminal.Response.StopReason)
+		assert.Equal(t, "stop", *terminal.Response.StopReason)
 	})
 
 	t.Run("MAX_TOKENS ends the call and the response incomplete", func(t *testing.T) {

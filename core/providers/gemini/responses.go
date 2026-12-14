@@ -1831,8 +1831,14 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 		candidate := response.Candidates[0]
 
 		if candidate.Content != nil && len(candidate.Content.Parts) > 0 {
+			// An error finish cuts the open streamed call, as the chat stream does by dropping
+			// the chunk: a piece or end part in that same chunk must not complete it.
+			cutsCall := isErrorFinishReason(candidate.FinishReason)
 			for _, part := range candidate.Content.Parts {
 				if part == nil {
+					continue
+				}
+				if cutsCall && state.streamedCall.open && isGeminiStreamedCallContinuation(part.FunctionCall) {
 					continue
 				}
 				partResponses := processGeminiPart(part, state, sequenceNumber+len(responses))

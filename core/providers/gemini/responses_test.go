@@ -25,6 +25,40 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+func replayMessages(args string) []schemas.ResponsesMessage {
+	return []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: new("mcp"), CallID: new("c1"), Arguments: &args}}}
+}
+
+func TestGeminiReplayDuplicateArguments(t *testing.T) {
+	for _, tc := range []struct{ args, want string }{
+		{`{"action":"call","arguments":{"mode":"replace","text":"body","mode":"replace"}}`, `{"action":"call","arguments":{"mode":"replace","text":"body"}}`},
+		{`{"items":[{"mode":1,"m\u006fde":9007199254740993},{"mode":2}]}`, `{"items":[{"mode":9007199254740993},{"mode":2}]}`},
+		{`{ "z":1.00, "a":"\u0061" }`, `{"z":1.00,"a":"\u0061"}`},
+	} {
+		chat, _, err := convertBifrostMessagesToGemini([]schemas.ChatMessage{{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: new("c1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("mcp"), Arguments: tc.args}}}}}})
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, string(chat[0].Parts[0].FunctionCall.Args))
+		for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+			contents, _, err := convertResponsesMessagesToGeminiContents(replayMessages(tc.args), "gemini-2.5-flash", provider)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, string(contents[0].Parts[0].FunctionCall.Args))
+		}
+	}
+}
+
+func BenchmarkGeminiReplayArguments(b *testing.B) {
+	for name, args := range map[string]string{"unique": `{"action":"call","arguments":{"mode":"replace","text":"body"}}`, "duplicate": `{"action":"call","arguments":{"mode":"replace","text":"body","mode":"replace"}}`} {
+		b.Run(name, func(b *testing.B) {
+			messages := replayMessages(args)
+			for b.Loop() {
+				if _, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-2.5-flash", schemas.Vertex); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestStripFunctionResponseMediaRefs_AllocationScaling pins the allocation shape of
 // the $ref strip.
 //

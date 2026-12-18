@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -22,6 +24,27 @@ import (
 	"github.com/tidwall/sjson"
 	"github.com/valyala/fasthttp"
 )
+
+func replayFunctionArgs(raw string) (json.RawMessage, error) {
+	if raw == "" {
+		return json.RawMessage("{}"), nil
+	}
+	value := jsontext.Value(raw)
+	err := value.Format(jsontext.PreserveRawStrings(true), jsontext.AllowInvalidUTF8(true))
+	if err == nil {
+		return json.RawMessage(value), nil
+	}
+	if !errors.Is(err, jsontext.ErrDuplicateName) || !json.Valid([]byte(raw)) {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var args any
+	if err := dec.Decode(&args); err != nil {
+		return nil, err
+	}
+	return providerUtils.MarshalSorted(args)
+}
 
 var defaultGeminiImageURLSchemes = []string{"http", "https"}
 
@@ -2697,16 +2720,8 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 			for _, toolCall := range message.ChatAssistantMessage.ToolCalls {
 				// Convert tool call to function call part
 				if toolCall.Function.Name != nil {
-					// Preserve original key ordering of tool arguments for prompt caching.
-					var argsRaw json.RawMessage
-					if toolCall.Function.Arguments != "" {
-						var buf bytes.Buffer
-						if err := json.Compact(&buf, []byte(toolCall.Function.Arguments)); err == nil {
-							argsRaw = buf.Bytes()
-						} else {
-							argsRaw = json.RawMessage("{}")
-						}
-					} else {
+					argsRaw, err := replayFunctionArgs(toolCall.Function.Arguments)
+					if err != nil {
 						argsRaw = json.RawMessage("{}")
 					}
 					// Handle ID: use it if available, otherwise fallback to function name

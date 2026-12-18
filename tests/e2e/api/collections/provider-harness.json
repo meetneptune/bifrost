@@ -376445,6 +376445,214 @@
           ]
         }
       ]
+    },
+    {
+      "name": "440. Tool history with repeated mode keys (nested duplicate tool arguments)",
+      "description": "Chat tool_calls and Responses function_call history carry arguments as a string. Keep both mode keys inside settings so replay through the shared Gemini converter exercises duplicate map key rejection on both hosts.",
+      "item": [
+        {
+          "name": "440.1 gemini/gemini-2.5-flash /v1/chat/completions tool history - nested duplicate tool arguments",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "duplicate-args-gemini-chat-{{$guid}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the settings and reply with only the returned status.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"tool_calls\": [\n        {\n          \"id\": \"call_settings\",\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"apply_settings\",\n            \"arguments\": \"{\\\"settings\\\":{\\\"mode\\\":\\\"quiet\\\",\\\"mode\\\":\\\"normal\\\"}}\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"tool\",\n      \"tool_call_id\": \"call_settings\",\n      \"content\": \"{\\\"status\\\":\\\"applied\\\"}\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"apply_settings\",\n        \"description\": \"Apply device settings.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"settings\": {\n              \"type\": \"object\",\n              \"properties\": {\n                \"mode\": {\n                  \"type\": \"string\"\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"max_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Tool history is accepted and returns the applied status', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, text).not.to.match(/duplicate (?:map )?key|key already set|invalid json payload/i);",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var answer = body.choices[0].message.content;",
+                  "  pm.expect(answer, text).to.match(/\\bapplied\\b/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "440.2 gemini/gemini-2.5-flash /v1/responses tool history - nested duplicate tool arguments",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "duplicate-args-gemini-responses-{{$guid}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the settings and reply with only the returned status.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_settings\",\n      \"name\": \"apply_settings\",\n      \"arguments\": \"{\\\"settings\\\":{\\\"mode\\\":\\\"quiet\\\",\\\"mode\\\":\\\"normal\\\"}}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_settings\",\n      \"output\": \"{\\\"status\\\":\\\"applied\\\"}\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"apply_settings\",\n      \"description\": \"Apply device settings.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"settings\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"mode\": {\n                \"type\": \"string\"\n              }\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Tool history is accepted and returns the applied status', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, text).not.to.match(/duplicate (?:map )?key|key already set|invalid json payload/i);",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var answer = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) {",
+                  "      return part.type === 'output_text' && /\\bapplied\\b/i.test(part.text);",
+                  "    });",
+                  "  });",
+                  "  pm.expect(answer, text).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "440.3 vertex/gemini-2.5-flash /v1/chat/completions tool history - nested duplicate tool arguments",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "duplicate-args-vertex-chat-{{$guid}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the settings and reply with only the returned status.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"tool_calls\": [\n        {\n          \"id\": \"call_settings\",\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"apply_settings\",\n            \"arguments\": \"{\\\"settings\\\":{\\\"mode\\\":\\\"quiet\\\",\\\"mode\\\":\\\"normal\\\"}}\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"tool\",\n      \"tool_call_id\": \"call_settings\",\n      \"content\": \"{\\\"status\\\":\\\"applied\\\"}\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"apply_settings\",\n        \"description\": \"Apply device settings.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"settings\": {\n              \"type\": \"object\",\n              \"properties\": {\n                \"mode\": {\n                  \"type\": \"string\"\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"max_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Tool history is accepted and returns the applied status', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, text).not.to.match(/duplicate (?:map )?key|key already set|invalid json payload/i);",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var answer = body.choices[0].message.content;",
+                  "  pm.expect(answer, text).to.match(/\\bapplied\\b/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "440.4 vertex/gemini-2.5-flash /v1/responses tool history - nested duplicate tool arguments",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "duplicate-args-vertex-responses-{{$guid}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the settings and reply with only the returned status.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_settings\",\n      \"name\": \"apply_settings\",\n      \"arguments\": \"{\\\"settings\\\":{\\\"mode\\\":\\\"quiet\\\",\\\"mode\\\":\\\"normal\\\"}}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_settings\",\n      \"output\": \"{\\\"status\\\":\\\"applied\\\"}\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"apply_settings\",\n      \"description\": \"Apply device settings.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"settings\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"mode\": {\n                \"type\": \"string\"\n              }\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"max_output_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Tool history is accepted and returns the applied status', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, text).not.to.match(/duplicate (?:map )?key|key already set|invalid json payload/i);",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var answer = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) {",
+                  "      return part.type === 'output_text' && /\\bapplied\\b/i.test(part.text);",
+                  "    });",
+                  "  });",
+                  "  pm.expect(answer, text).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

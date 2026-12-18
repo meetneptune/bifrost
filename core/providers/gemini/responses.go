@@ -5772,20 +5772,13 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 			case schemas.ResponsesMessageTypeFunctionCall:
 				// Convert function call to Gemini FunctionCall
 				if msg.ResponsesToolMessage.Name != nil {
-					var argsRaw json.RawMessage
+					var rawArgs string
 					if msg.ResponsesToolMessage.Arguments != nil {
-						rawArgs := strings.TrimSpace(*msg.ResponsesToolMessage.Arguments)
-						if rawArgs == "" {
-							rawArgs = "{}"
-						}
-						var buf bytes.Buffer
-						if err := json.Compact(&buf, []byte(rawArgs)); err != nil {
-							return nil, nil, fmt.Errorf("failed to decode function call arguments: %w", err)
-						}
-						argsRaw = buf.Bytes()
+						rawArgs = strings.TrimSpace(*msg.ResponsesToolMessage.Arguments)
 					}
-					if argsRaw == nil {
-						argsRaw = json.RawMessage("{}")
+					argsRaw, err := replayFunctionArgs(rawArgs)
+					if err != nil {
+						return nil, nil, fmt.Errorf("failed to decode function call arguments: %w", err)
 					}
 
 					var thoughtSig string
